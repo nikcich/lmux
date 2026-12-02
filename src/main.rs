@@ -151,6 +151,7 @@ struct App {
     count: Label,
     wss: RefCell<Vec<Rc<Ws>>>,
     next: Cell<u32>,
+    quit_ok: Cell<bool>,
 }
 
 fn replace_widget(old: &Widget, new: &Widget) {
@@ -201,10 +202,12 @@ impl App {
         let (a1, w1) = (self.clone(), ws.clone());
         let (a2, w2) = (self.clone(), ws.clone());
         let (a3, w3) = (self.clone(), ws.clone());
+        let (a4, w4) = (self.clone(), ws.clone());
         let cb = Rc::new(Callbacks {
             on_empty: Box::new(move |p| a1.close_pane(&w1, p)),
             on_split: Box::new(move |p, o| a2.split(&w2, p, o)),
             on_drop_edge: Box::new(move |p, e, id| a3.drop_edge(&w3, p, e, id)),
+            on_close_tab: Box::new(move |p, id| a4.request_close_tab(&w4, p, id)),
         });
         let pane = pane::Pane::new(cb);
         ws.panes.borrow_mut().push(pane.clone());
@@ -255,7 +258,7 @@ impl App {
         close.set_halign(gtk4::Align::End);
         {
             let (app, id) = (self.clone(), id.clone());
-            close.connect_clicked(move |_| app.remove_workspace(&id));
+            close.connect_clicked(move |_| app.request_close_workspace(&id));
         }
         let trailing = gtk4::Overlay::new();
         trailing.set_child(Some(&hint));
@@ -406,14 +409,10 @@ impl App {
 
         let id = ws.id.clone();
         let (a1, id1) = (self.clone(), id.clone());
-        menu.append(&menu_item("Close workspace", true, &pop, move || a1.remove_workspace(&id1)));
+        menu.append(&menu_item("Close workspace", true, &pop, move || a1.request_close_workspace(&id1)));
         let others: Vec<String> = self.wss.borrow().iter().filter(|w| w.id != id).map(|w| w.id.clone()).collect();
         let a2 = self.clone();
-        menu.append(&menu_item("Close other workspaces", !others.is_empty(), &pop, move || {
-            for o in &others {
-                a2.remove_workspace(o);
-            }
-        }));
+        menu.append(&menu_item("Close other workspaces", !others.is_empty(), &pop, move || a2.request_close_others(others.clone())));
 
         show_menu(&pop, ws.row.upcast_ref(), x, y, &menu);
     }
@@ -519,6 +518,104 @@ impl App {
         }
     }
 
+    fn confirm(&self, title: &str, detail: &str, action: &str, then: impl FnOnce() + 'static) {
+        let dialog = gtk4::AlertDialog::builder()
+            .modal(true)
+            .message(title)
+            .detail(detail)
+            .buttons(["Cancel", action])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        dialog.choose(Some(&self.window), None::<&gio::Cancellable>, move |res| {
+            if matches!(res, Ok(1)) {
+                then();
+            }
+        });
+    }
+
+    fn running_in(ws: &Ws) -> Vec<String> {
+        ws.panes
+            .borrow()
+            .iter()
+            .flat_map(|p| p.tabs.borrow().iter().filter_map(|t| t.term.running_command()).collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn describe(cmds: &[String]) -> String {
+        let mut names: Vec<String> = Vec::new();
+        for c in cmds {
+            if !names.contains(c) {
+                names.push(c.clone());
+            }
+        }
+        match names.len() {
+            0 => String::new(),
+            1 => format!("\u{201c}{}\u{201d} is", names[0]),
+            2 => format!("\u{201c}{}\u{201d} and \u{201c}{}\u{201d} are", names[0], names[1]),
+            n => format!("\u{201c}{}\u{201d} and {} other programs are", names[0], n - 1),
+        }
+    }
+
+    fn request_close_workspace(self: &Rc<Self>, id: &str) {
+        let Some(ws) = self.wss.borrow().iter().find(|w| w.id == id).cloned() else { return };
+        let running = Self::running_in(&ws);
+        let last = self.wss.borrow().len() == 1;
+        let (app, wid) = (self.clone(), id.to_string());
+        let then = move || app.remove_workspace(&wid);
+        if last {
+            let detail = if running.is_empty() {
+                "This is the last workspace, so closing it quits lmux.".to_string()
+            } else {
+                format!("{} still running. Quitting will end it.", Self::describe(&running))
+            };
+            self.confirm("Quit lmux?", &detail, "Quit", then);
+        } else if !running.is_empty() {
+            let detail = format!("{} still running in this workspace. Closing it will end it.", Self::describe(&running));
+            self.confirm("Close workspace?", &detail, "Close", then);
+        } else {
+            then();
+        }
+    }
+
+    fn request_close_others(self: &Rc<Self>, ids: Vec<String>) {
+        let running: Vec<String> = self
+            .wss
+            .borrow()
+            .iter()
+            .filter(|w| ids.contains(&w.id))
+            .flat_map(|w| Self::running_in(w))
+            .collect();
+        let app = self.clone();
+        let then = move || {
+            for id in &ids {
+                app.remove_workspace(id);
+            }
+        };
+        if running.is_empty() {
+            then();
+        } else {
+            let detail = format!("{} still running in the other workspaces. Closing them will end it.", Self::describe(&running));
+            self.confirm("Close other workspaces?", &detail, "Close all", then);
+        }
+    }
+
+    fn request_close_tab(self: &Rc<Self>, ws: &Rc<Ws>, pane: &Rc<Pane>, tab_id: u64) {
+        if pane.tabs.borrow().len() <= 1 && ws.panes.borrow().len() <= 1 {
+            self.request_close_workspace(&ws.id);
+            return;
+        }
+        let running = pane.tabs.borrow().iter().find(|t| t.id == tab_id).and_then(|t| t.term.running_command());
+        match running {
+            Some(cmd) => {
+                let pane = pane.clone();
+                let detail = format!("\u{201c}{cmd}\u{201d} is still running in this tab. Closing it will end it.");
+                self.confirm("Close tab?", &detail, "Close", move || pane.remove_tab(tab_id));
+            }
+            None => pane.remove_tab(tab_id),
+        }
+    }
+
     fn remove_workspace(self: &Rc<Self>, id: &str) {
         let idx = match self.wss.borrow().iter().position(|w| w.id == id) {
             Some(i) => i,
@@ -534,6 +631,7 @@ impl App {
         let len = self.wss.borrow().len();
         self.renumber();
         if len == 0 {
+            self.quit_ok.set(true);
             self.window.close();
         } else if was_selected {
             self.select(idx.saturating_sub(1).min(len - 1));
@@ -727,6 +825,7 @@ fn build_ui(app: &Application) {
         count,
         wss: RefCell::new(Vec::new()),
         next: Cell::new(0),
+        quit_ok: Cell::new(false),
     });
 
     {

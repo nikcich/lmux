@@ -169,6 +169,7 @@ pub struct Callbacks {
     pub on_empty: Box<dyn Fn(&Rc<Pane>)>,
     pub on_split: Box<dyn Fn(&Rc<Pane>, Orientation)>,
     pub on_drop_edge: Box<dyn Fn(&Rc<Pane>, Edge, u64)>,
+    pub on_close_tab: Box<dyn Fn(&Rc<Pane>, u64)>,
 }
 
 pub struct Pane {
@@ -608,7 +609,7 @@ impl Pane {
                 }
                 2 => {
                     if let Some((_, p)) = lookup(id) {
-                        p.remove_tab(id);
+                        p.request_close_tab(id);
                     }
                 }
                 3 => {
@@ -622,7 +623,7 @@ impl Pane {
         }
         close.connect_clicked(move |_| {
             if let Some((_, p)) = lookup(id) {
-                p.remove_tab(id);
+                p.request_close_tab(id);
             }
         });
         {
@@ -698,6 +699,10 @@ impl Pane {
             None => (self.cb.on_empty)(self),
         }
         Some(tab)
+    }
+
+    pub fn request_close_tab(self: &Rc<Self>, id: u64) {
+        (self.cb.on_close_tab)(self, id);
     }
 
     pub fn remove_tab(self: &Rc<Self>, id: u64) {
@@ -796,7 +801,7 @@ impl Pane {
         let w4 = w.clone();
         menu.append(&menu_item_hint("Close Tab", "Ctrl+Shift+W", true, &pop, move || {
             if let Some(p) = w4.upgrade() {
-                p.remove_tab(id);
+                p.request_close_tab(id);
             }
         }));
 
@@ -914,7 +919,7 @@ impl Pane {
                 }
             }
         };
-        menu.append(&menu_item("Close tab", true, &pop, act(&w, Rc::new(move |p| p.remove_tab(id)))));
+        menu.append(&menu_item("Close tab", true, &pop, act(&w, Rc::new(move |p| p.request_close_tab(id)))));
         let left: Vec<u64> = ids[..idx].to_vec();
         let right: Vec<u64> = ids[idx + 1..].to_vec();
         let others: Vec<u64> = ids.iter().copied().filter(|t| *t != id).collect();
@@ -989,7 +994,7 @@ impl Pane {
 
     pub fn close_active_tab(self: &Rc<Self>) {
         if let Some(t) = self.active_tab() {
-            self.remove_tab(t.id);
+            self.request_close_tab(t.id);
         }
     }
 

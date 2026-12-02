@@ -534,6 +534,22 @@ impl TermHandle {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned())
     }
 
+    pub fn running_command(&self) -> Option<String> {
+        let pid = self.pid?;
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+            for child in children.split_whitespace() {
+                if let Ok(comm) = std::fs::read_to_string(format!("/proc/{child}/comm")) {
+                    let comm = comm.trim();
+                    if !comm.is_empty() {
+                        return Some(comm.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn has_selection(&self) -> bool {
         self.state.borrow().term.has_selection()
     }
