@@ -619,7 +619,14 @@ fn build_ui(app: &Application) {
         gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_USER);
     }
 
-    let window = ApplicationWindow::builder().application(app).title("lmux").default_width(1300).default_height(800).build();
+    let (win_w, win_h) = std::env::var("LMUX_WINDOW_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1300, 800));
+    let window = ApplicationWindow::builder().application(app).title("lmux").default_width(win_w).default_height(win_h).build();
 
     let header = HeaderBar::new();
     header.set_show_title_buttons(false);

@@ -1,0 +1,4 @@
+capture/.venv/
+capture/__pycache__/
+out/
+node_modules/
