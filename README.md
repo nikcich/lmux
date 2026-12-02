@@ -1,3 +1,6 @@
+
+https://github.com/user-attachments/assets/486e6c3a-f5b4-4f74-9e52-b12c6bf315b6
+
 # lmux
 
 A Linux terminal multiplexer in the spirit of [cmux](https://github.com/manaflow-ai/cmux): vertical workspaces,
