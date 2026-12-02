@@ -35,10 +35,15 @@ pub struct Tab {
     pub label: Label,
     pub term: TermHandle,
     pub custom_title: RefCell<Option<String>>,
+    dot: GBox,
     focus_handler: RefCell<Option<glib::SignalHandlerId>>,
 }
 
 impl Tab {
+    pub fn set_unread(&self, on: bool) {
+        self.dot.set_visible(on);
+    }
+
     pub fn display_title(&self) -> String {
         if let Some(t) = self.custom_title.borrow().as_ref() {
             return t.clone();
@@ -170,6 +175,9 @@ pub struct Callbacks {
     pub on_split: Box<dyn Fn(&Rc<Pane>, Orientation)>,
     pub on_drop_edge: Box<dyn Fn(&Rc<Pane>, Edge, u64)>,
     pub on_close_tab: Box<dyn Fn(&Rc<Pane>, u64)>,
+    pub on_focus: Box<dyn Fn(&Rc<Pane>, u64)>,
+    pub on_notify: Box<dyn Fn(&Rc<Pane>, u64, String, String)>,
+    pub on_bell: Box<dyn Fn(&Rc<Pane>, u64)>,
 }
 
 pub struct Pane {
@@ -178,6 +186,7 @@ pub struct Pane {
     scroller: ScrolledWindow,
     search: GBox,
     zoom_badge: Label,
+    ring: DrawingArea,
     search_entry: Entry,
     search_label: Label,
     tabs_box: GBox,
@@ -298,6 +307,23 @@ impl Pane {
             });
         }
         body.add_overlay(&zone_area);
+        let ring = DrawingArea::new();
+        ring.set_can_target(false);
+        ring.set_hexpand(true);
+        ring.set_vexpand(true);
+        ring.set_visible(false);
+        ring.set_draw_func(|_, cr, w, h| {
+            let (w, h) = (w as f64, h as f64);
+            cr.set_source_rgba(0.04, 0.52, 1.0, 0.16);
+            cr.set_line_width(8.0);
+            cr.rectangle(4.0, 4.0, w - 8.0, h - 8.0);
+            let _ = cr.stroke();
+            cr.set_source_rgba(0.04, 0.52, 1.0, 0.95);
+            cr.set_line_width(2.5);
+            cr.rectangle(1.5, 1.5, w - 3.0, h - 3.0);
+            let _ = cr.stroke();
+        });
+        body.add_overlay(&ring);
 
         let search = GBox::new(Orientation::Horizontal, 4);
         search.add_css_class("searchbar");
@@ -335,6 +361,7 @@ impl Pane {
             scroller,
             search,
             zoom_badge,
+            ring,
             search_entry,
             search_label,
             tabs_box,
@@ -565,7 +592,18 @@ impl Pane {
                 }
             },
             cwd,
+            id,
         );
+        term.set_on_notify(move |t, b| {
+            if let Some((_, p)) = lookup(id) {
+                (p.cb.on_notify)(&p, id, t, b);
+            }
+        });
+        term.set_on_bell(move || {
+            if let Some((_, p)) = lookup(id) {
+                (p.cb.on_bell)(&p, id);
+            }
+        });
 
         term.set_on_search(move || {
             if let Some((_, p)) = lookup(id) {
@@ -601,8 +639,13 @@ impl Pane {
         widget.set_halign(gtk4::Align::Start);
         let close = icon_button(Icon::Close, 12, None);
         close.add_css_class("tabclose");
+        let dot = GBox::new(Orientation::Horizontal, 0);
+        dot.add_css_class("tabdot");
+        dot.set_valign(gtk4::Align::Center);
+        dot.set_visible(false);
         widget.append(&icon);
         widget.append(&label);
+        widget.append(&dot);
         widget.append(&close);
 
         {
@@ -649,7 +692,7 @@ impl Pane {
             widget.add_controller(src);
         }
 
-        let tab = Rc::new(Tab { id, widget, label, term, custom_title: RefCell::new(None), focus_handler: RefCell::new(None) });
+        let tab = Rc::new(Tab { id, widget, label, term, custom_title: RefCell::new(None), dot, focus_handler: RefCell::new(None) });
         self.insert_tab(tab.clone(), index);
         self.select_tab(id);
         tab
@@ -672,10 +715,12 @@ impl Pane {
             r.borrow_mut().insert(tab.id, (Rc::downgrade(&tab), Rc::downgrade(self)));
         });
         let w = Rc::downgrade(self);
+        let tab_id = tab.id;
         let h = tab.term.area.connect_has_focus_notify(move |a| {
             if let Some(p) = w.upgrade() {
                 if a.has_focus() {
                     p.root.add_css_class("focused");
+                    (p.cb.on_focus)(&p, tab_id);
                 } else {
                     p.root.remove_css_class("focused");
                 }
@@ -992,6 +1037,10 @@ impl Pane {
         let id = tab.id;
         self.insert_tab(tab, None);
         self.select_tab(id);
+    }
+
+    pub fn set_attention(&self, on: bool) {
+        self.ring.set_visible(on);
     }
 
     pub fn set_zoomed(&self, on: bool) {

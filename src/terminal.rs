@@ -33,6 +33,7 @@ struct Behavior {
 thread_local! {
     static TERMS: RefCell<Vec<Weak<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
     static ZOOM: Cell<f64> = const { Cell::new(0.0) };
+    static CHILD_ENV: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static FAMILIES: RefCell<std::collections::HashMap<String, String>> = RefCell::new(std::collections::HashMap::new());
     static BEHAVIOR: RefCell<Behavior> = RefCell::new(Behavior { bell: "both".into(), copy_on_select: false });
 }
@@ -131,6 +132,8 @@ struct State {
     exited: bool,
     on_exit: Option<Rc<dyn Fn()>>,
     on_search: Option<Rc<dyn Fn()>>,
+    on_notify: Option<Rc<dyn Fn(String, String)>>,
+    on_bell: Option<Rc<dyn Fn()>>,
     pressed: Option<u32>,
     pointer: (f64, f64),
     autoscroll_running: bool,
@@ -652,6 +655,14 @@ impl TermHandle {
         self.state.borrow_mut().on_search = Some(Rc::new(f));
     }
 
+    pub fn set_on_notify(&self, f: impl Fn(String, String) + 'static) {
+        self.state.borrow_mut().on_notify = Some(Rc::new(f));
+    }
+
+    pub fn set_on_bell(&self, f: impl Fn() + 'static) {
+        self.state.borrow_mut().on_bell = Some(Rc::new(f));
+    }
+
     pub fn search(&self, needle: &str) -> usize {
         let mut s = self.state.borrow_mut();
         if needle.is_empty() {
@@ -763,7 +774,11 @@ fn update_link(st: &Rc<RefCell<State>>) {
     }
 }
 
-pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHandle {
+pub fn set_child_env(vars: Vec<(String, String)>) {
+    CHILD_ENV.with(|e| *e.borrow_mut() = vars);
+}
+
+pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>, tab_id: u64) -> TermHandle {
     let area = DrawingArea::new();
     area.set_hexpand(true);
     area.set_vexpand(true);
@@ -789,6 +804,12 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "lmux");
+    cmd.env("LMUX_TAB_ID", tab_id.to_string());
+    CHILD_ENV.with(|e| {
+        for (k, v) in e.borrow().iter() {
+            cmd.env(k, v);
+        }
+    });
     let dir = cwd.filter(|d| std::path::Path::new(d).is_dir()).or_else(|| std::env::var("HOME").ok());
     if let Some(d) = dir {
         cmd.cwd(d);
@@ -834,6 +855,8 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
         exited: false,
         on_exit: Some(Rc::new(on_exit)),
         on_search: None,
+        on_notify: None,
+        on_bell: None,
         pressed: None,
         pointer: (0.0, 0.0),
         autoscroll_running: false,
@@ -862,7 +885,7 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
             while let Ok(msg) = rx.recv().await {
                 match msg {
                     Msg::Data(data) => {
-                        let bell = {
+                        let (bell, notes) = {
                             let mut s = state.borrow_mut();
                             s.term.write(&data);
                             if let Some(n) = s.search_needle.clone() {
@@ -872,7 +895,12 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                             if !resp.is_empty() {
                                 s.send(&resp);
                             }
-                            s.term.take_bell()
+                            let bell = s.term.take_bell();
+                            let mut notes = Vec::new();
+                            while let Some(n) = s.term.take_notification() {
+                                notes.push(n);
+                            }
+                            (bell, notes)
                         };
                         if bell {
                             let mode = BEHAVIOR.with(|b| b.borrow().bell.clone());
@@ -885,6 +913,18 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                                 state.borrow_mut().bell_until = Some(Instant::now() + Duration::from_millis(140));
                                 let a = area.clone();
                                 glib::timeout_add_local_once(Duration::from_millis(170), move || a.queue_draw());
+                            }
+                        }
+                        if bell {
+                            let cb = state.borrow().on_bell.clone();
+                            if let Some(cb) = cb {
+                                cb();
+                            }
+                        }
+                        for (t, b) in notes {
+                            let cb = state.borrow().on_notify.clone();
+                            if let Some(cb) = cb {
+                                cb(t, b);
                             }
                         }
                         area.queue_draw();

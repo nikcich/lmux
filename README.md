@@ -31,6 +31,12 @@ cargo build --release   # build.rs runs `zig build -Demit-lib-vt` on the vendore
 | Close tab | `Ctrl+Shift+W` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Workspaces | `Ctrl+PageUp/Down`, `Alt+1..9` |
+| Move workspace up / down | `Ctrl+Shift+PageUp/Down` (or drag it in the sidebar) |
+| Focus neighboring pane | `Ctrl+Alt+Arrows` |
+| Move the nearest divider | `Ctrl+Alt+Shift+Arrows` |
+| Zoom a pane / restore | `Ctrl+Shift+Enter` |
+| Jump to latest unread | `Ctrl+Shift+U` |
+| Settings | `Ctrl+,` |
 | Toggle sidebar | `Ctrl+Shift+B` |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` (middle-click pastes selection) |
 | Find | `Ctrl+Shift+F` |
@@ -40,7 +46,61 @@ cargo build --release   # build.rs runs `zig build -Demit-lib-vt` on the vendore
 
 Right-click a tab, workspace, or the terminal for context menus. Double-click empty tab-bar space for a new tab.
 
+Every shortcut can be changed or turned off under `[keys]` in the config file (see below).
+
+## Configuration
+
+Open **Settings** (`Ctrl+,` or the gear in the top bar) or edit `~/.config/lmux/config.toml`. Both change the same
+file and apply live: font, font size, one of eight themes (that also retint the window), cursor shape and blinking,
+scrollback, copy-on-select, bell, shell, and the options below. Hand edits keep your comments, and a file with a typo
+is ignored (Settings shows why) until you fix it.
+
+```toml
+[theme]
+name = "tokyo-night"      # lmux-dark, tokyo-night, dracula, nord, gruvbox-dark, solarized-dark, catppuccin-mocha, one-dark
+background = "#101014"    # optional overrides
+
+[keys]
+split_right = "ctrl+alt+r"
+zoom_pane = ""            # an empty string turns a shortcut off
+```
+
+## Sessions
+
+lmux reopens where you left off: workspaces (order, names, colors), split layout and divider positions, tabs (with
+custom names and working directories), the selected workspace, and window size. Shells start fresh in their saved
+directories. Turn it off with `restore_session = false` in `[window]`, or start clean once with `LMUX_NO_RESTORE=1`.
+
+## Agent notifications
+
+Know which terminal needs you. A pane gets a blue ring, its tab a dot, its workspace card an unread badge and the
+message, and the bell in the top bar a count (click it for the list). Looking at the pane clears it, and
+`Ctrl+Shift+U` jumps to the latest one. When lmux is not focused you also get a desktop notification.
+
+Notifications come from:
+
+- the terminal escape sequences OSC 9 and OSC 777 (`printf '\e]9;Build finished\a'`),
+- a terminal bell in a pane you are not looking at (configurable),
+- the `lmux notify` command, which targets the terminal you run it in:
+
+```sh
+lmux notify --title "Deploy" "Finished in 41s"
+```
+
+For **Claude Code**, add hooks to `~/.claude/settings.json` so each session reports back to its own pane:
+
+```json
+{
+  "hooks": {
+    "Notification": [{ "hooks": [{ "type": "command", "command": "lmux notify --title 'Claude Code' --body 'Needs your attention'" }] }],
+    "Stop":         [{ "hooks": [{ "type": "command", "command": "lmux notify --title 'Claude Code' --body 'Finished'" }] }]
+  }
+}
+```
+
+Any other agent or script that can run a command works the same way. Each terminal gets `LMUX_TAB_ID` and
+`LMUX_SOCKET` in its environment; the socket is private to your user.
+
 ## Status
 
-MVP. Not yet implemented: notifications and attention rings, inline images (kitty graphics/sixel), kitty keyboard
-protocol, config file, session restore.
+Not yet implemented: inline images (kitty graphics/sixel), kitty keyboard protocol.

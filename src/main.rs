@@ -1,7 +1,9 @@
 mod config;
 mod icons;
+mod ipc;
 mod keymap;
 mod keys;
+mod notes;
 mod pane;
 mod session;
 mod settings;
@@ -116,6 +118,21 @@ row:selected .wsclose { color: #ffffff; }
 .zoombadge { font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #0a84ff; background: rgba(10, 132, 255, 0.14); border-radius: 6px; padding: 2px 7px; margin: 0 6px; }
 .pane.zoomed .panebar { box-shadow: inset 0 -2px 0 rgba(10, 132, 255, 0.55); }
 .kbd { font-family: monospace; font-size: 12px; color: #c8c8be; background: #2b2b28; border-radius: 6px; padding: 3px 9px; }
+.wsnote { font-size: 12px; font-weight: 500; color: #c8c8be; }
+row:selected .ws .wsnote { color: rgba(255, 255, 255, 0.9); }
+.wsbadge { background: #0a84ff; color: #ffffff; border-radius: 9px; min-width: 18px; padding: 1px 6px; font-size: 11px; font-weight: 700; }
+row:hover .wsbadge { opacity: 0; }
+.tabdot { min-width: 8px; min-height: 8px; border-radius: 4px; background: #0a84ff; margin-left: 2px; }
+.bellbadge { background: #0a84ff; color: #ffffff; border-radius: 8px; min-width: 14px; padding: 0 4px; font-size: 10px; font-weight: 700; margin: 1px 1px 0 0; }
+.notifs .notifhead { padding: 8px 6px 6px 12px; }
+.notiftitle { font-weight: 600; font-size: 13px; color: #ececE4; }
+.notifs button.notifitem { padding: 9px 12px; border-radius: 8px; }
+.notifitem .nt { font-weight: 600; color: #a8a89e; }
+.notifitem .nt-unread { font-weight: 600; color: #ffffff; }
+.notifitem .nb { color: #a8a89e; font-size: 12px; }
+.notifitem .nm { color: #6f6f66; font-size: 11px; }
+.tabmenu button.notifitem:hover .nb, .tabmenu button.notifitem:hover .nm { color: rgba(255, 255, 255, 0.82); }
+.notifempty { color: #858579; padding: 18px 16px; }
 .panebar { background: #1b1b19; min-height: 40px; padding: 0 8px 0 6px; border-bottom: none; }
 .panetab { padding: 0 8px 0 12px; margin: 6px 2px 0 2px; background: transparent; color: #8d8d83; border-radius: 9px 9px 0 0; min-height: 34px; font-size: 13px; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out; }
 .panetab:hover { background: #232321; color: #c8c8be; }
@@ -169,6 +186,8 @@ struct Ws {
     meta: Label,
     branch_icon: Widget,
     hint: Label,
+    badge: Label,
+    note_line: Label,
     ribbon: GBox,
     custom_title: RefCell<Option<String>>,
     color: Cell<Option<usize>>,
@@ -189,6 +208,9 @@ struct App {
     next: Cell<u32>,
     quit_ok: Cell<bool>,
     last_saved: RefCell<String>,
+    notes: RefCell<notes::Store>,
+    gapp: Application,
+    bell_badge: Label,
 }
 
 fn replace_widget(old: &Widget, new: &Widget) {
@@ -240,11 +262,15 @@ impl App {
         let (a2, w2) = (self.clone(), ws.clone());
         let (a3, w3) = (self.clone(), ws.clone());
         let (a4, w4) = (self.clone(), ws.clone());
+        let (a5, a6, a7) = (self.clone(), self.clone(), self.clone());
         let cb = Rc::new(Callbacks {
             on_empty: Box::new(move |p| a1.close_pane(&w1, p)),
             on_split: Box::new(move |p, o| a2.split(&w2, p, o)),
             on_drop_edge: Box::new(move |p, e, id| a3.drop_edge(&w3, p, e, id)),
             on_close_tab: Box::new(move |p, id| a4.request_close_tab(&w4, p, id)),
+            on_focus: Box::new(move |_, id| a5.on_tab_focus(id)),
+            on_notify: Box::new(move |_, id, t, b| a6.add_note(Some(id), &t, &b, true)),
+            on_bell: Box::new(move |_, id| a7.on_bell(id)),
         });
         let pane = pane::Pane::new(cb);
         ws.panes.borrow_mut().push(pane.clone());
@@ -287,7 +313,13 @@ impl App {
         text.set_hexpand(true);
         text.set_halign(gtk4::Align::Fill);
         text.set_valign(gtk4::Align::Center);
+        let note_line = Label::new(None);
+        note_line.add_css_class("wsnote");
+        note_line.set_xalign(0.0);
+        note_line.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        note_line.set_visible(false);
         text.append(&title);
+        text.append(&note_line);
         text.append(&meta_row);
 
         let hint = Label::new(None);
@@ -301,8 +333,15 @@ impl App {
             let (app, id) = (self.clone(), id.clone());
             close.connect_clicked(move |_| app.request_close_workspace(&id));
         }
+        let badge = Label::new(None);
+        badge.add_css_class("wsbadge");
+        badge.set_halign(gtk4::Align::End);
+        badge.set_valign(gtk4::Align::Center);
+        badge.set_visible(false);
+        badge.set_can_target(false);
         let trailing = gtk4::Overlay::new();
         trailing.set_child(Some(&hint));
+        trailing.add_overlay(&badge);
         trailing.add_overlay(&close);
         trailing.set_valign(gtk4::Align::Center);
 
@@ -336,6 +375,8 @@ impl App {
             meta,
             branch_icon: branch_icon.upcast(),
             hint,
+            badge,
+            note_line,
             ribbon,
             custom_title: RefCell::new(None),
             color: Cell::new(None),
@@ -757,7 +798,7 @@ impl App {
             Action::ZoomPane => self.toggle_zoom(),
             Action::MoveWorkspaceUp => self.move_workspace(-1),
             Action::MoveWorkspaceDown => self.move_workspace(1),
-            Action::JumpUnread => {}
+            Action::JumpUnread => self.jump_unread(),
             Action::Settings => settings::open(&self.window),
             _ => {}
         }
@@ -914,6 +955,190 @@ impl App {
         }
     }
 
+    fn ws_for_tab(&self, tab_id: u64) -> Option<Rc<Ws>> {
+        self.wss
+            .borrow()
+            .iter()
+            .find(|w| w.panes.borrow().iter().any(|p| p.tabs.borrow().iter().any(|t| t.id == tab_id)))
+            .cloned()
+    }
+
+    fn tab_has_focus(&self, tab_id: u64) -> bool {
+        self.window.is_active() && pane::lookup(tab_id).map(|(t, _)| t.term.area.has_focus()).unwrap_or(false)
+    }
+
+    fn add_note(self: &Rc<Self>, tab: Option<u64>, title: &str, body: &str, desktop: bool) {
+        let fallback = || self.target_pane().and_then(|(_, p)| p.active_tab()).map(|t| t.id);
+        let Some(tab_id) = tab.or_else(fallback) else { return };
+        let Some(ws) = self.ws_for_tab(tab_id) else { return };
+        let seen = self.tab_has_focus(tab_id);
+        let id = self.notes.borrow_mut().add(tab_id, &ws.id, title, body, seen);
+        let Some(id) = id else { return };
+        if !seen && desktop {
+            self.desktop_notify(id);
+        }
+        self.refresh_notifications();
+    }
+
+    fn desktop_notify(&self, id: u64) {
+        if !config::current().notifications.desktop || self.window.is_active() {
+            return;
+        }
+        let Some(note) = self.notes.borrow().get(id).cloned() else { return };
+        let n = gio::Notification::new(&note.title);
+        n.set_body(Some(&note.body));
+        n.set_default_action_and_target_value("app.focus-note", Some(&id.to_variant()));
+        self.gapp.send_notification(Some(&format!("lmux-{id}")), &n);
+    }
+
+    fn on_bell(self: &Rc<Self>, tab_id: u64) {
+        if !config::current().notifications.bell_marks_unread {
+            return;
+        }
+        let name = pane::lookup(tab_id).map(|(t, _)| t.display_title()).unwrap_or_default();
+        self.add_note(Some(tab_id), "Terminal bell", &name, false);
+    }
+
+    fn on_tab_focus(self: &Rc<Self>, tab_id: u64) {
+        if self.window.is_active() {
+            self.mark_tab_read(tab_id);
+        }
+    }
+
+    fn mark_tab_read(self: &Rc<Self>, tab_id: u64) {
+        if self.notes.borrow_mut().mark_tab_read(tab_id) {
+            self.refresh_notifications();
+        }
+    }
+
+    fn refresh_notifications(self: &Rc<Self>) {
+        let live: std::collections::HashSet<u64> = self
+            .wss
+            .borrow()
+            .iter()
+            .flat_map(|w| w.panes.borrow().iter().flat_map(|p| p.tabs.borrow().iter().map(|t| t.id).collect::<Vec<_>>()).collect::<Vec<_>>())
+            .collect();
+        self.notes.borrow_mut().retain_tabs(&live);
+        let ring = config::current().notifications.ring;
+        let store = self.notes.borrow();
+        for ws in self.wss.borrow().iter() {
+            let n = store.unread_ws(&ws.id);
+            ws.badge.set_text(&n.to_string());
+            ws.badge.set_visible(n > 0);
+            ws.hint.set_opacity(if n > 0 { 0.0 } else { 1.0 });
+            match store.latest_unread_ws(&ws.id) {
+                Some(note) => {
+                    let line = if note.body.is_empty() { note.title.clone() } else { format!("{}: {}", note.title, note.body) };
+                    ws.note_line.set_text(&line);
+                    ws.note_line.set_visible(true);
+                }
+                None => ws.note_line.set_visible(false),
+            }
+            for p in ws.panes.borrow().iter() {
+                let mut any = false;
+                for t in p.tabs.borrow().iter() {
+                    let unread = store.unread_tab(t.id) > 0;
+                    t.set_unread(unread);
+                    any |= unread;
+                }
+                p.set_attention(any && ring);
+            }
+        }
+        let total = store.total_unread();
+        self.bell_badge.set_text(&total.to_string());
+        self.bell_badge.set_visible(total > 0);
+    }
+
+    fn jump_to_tab(self: &Rc<Self>, tab_id: u64) {
+        let Some((tab, pane)) = pane::lookup(tab_id) else { return };
+        let Some(ws) = self.ws_for_tab(tab_id) else { return };
+        let idx = self.wss.borrow().iter().position(|w| w.id == ws.id).unwrap_or(0);
+        self.select(idx);
+        pane.select_tab(tab.id);
+        self.mark_tab_read(tab_id);
+    }
+
+    fn jump_unread(self: &Rc<Self>) {
+        let tab = self.notes.borrow().latest_unread().map(|n| n.tab);
+        if let Some(t) = tab {
+            self.jump_to_tab(t);
+        }
+    }
+
+    fn jump_to_note(self: &Rc<Self>, id: u64) {
+        let tab = self.notes.borrow().get(id).map(|n| n.tab);
+        if let Some(t) = tab {
+            self.window.present();
+            self.jump_to_tab(t);
+        }
+    }
+
+    fn show_notes(self: &Rc<Self>, anchor: &Widget) {
+        let pop = new_menu_popover(anchor, anchor.width() as f64 / 2.0, anchor.height() as f64);
+        let menu = GBox::new(Orientation::Vertical, 0);
+        menu.add_css_class("tabmenu");
+        menu.add_css_class("notifs");
+        menu.set_width_request(340);
+
+        let head = GBox::new(Orientation::Horizontal, 8);
+        head.add_css_class("notifhead");
+        let title = Label::new(Some("Notifications"));
+        title.add_css_class("notiftitle");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        let all = gtk4::Button::with_label("Mark all as read");
+        all.add_css_class("flat");
+        {
+            let (app, pop) = (self.clone(), pop.clone());
+            all.connect_clicked(move |_| {
+                app.notes.borrow_mut().mark_all_read();
+                app.refresh_notifications();
+                pop.popdown();
+            });
+        }
+        head.append(&title);
+        head.append(&all);
+        menu.append(&head);
+
+        let items: Vec<notes::Note> = self.notes.borrow().all().take(12).cloned().collect();
+        if items.is_empty() {
+            let empty = Label::new(Some("Nothing needs your attention."));
+            empty.add_css_class("notifempty");
+            empty.set_xalign(0.0);
+            menu.append(&empty);
+        }
+        for note in items {
+            let b = gtk4::Button::new();
+            b.add_css_class("flat");
+            b.add_css_class("notifitem");
+            let v = GBox::new(Orientation::Vertical, 2);
+            let t = Label::new(Some(&note.title));
+            t.add_css_class(if note.read { "nt" } else { "nt-unread" });
+            t.set_xalign(0.0);
+            v.append(&t);
+            if !note.body.is_empty() {
+                let body = Label::new(Some(&note.body));
+                body.add_css_class("nb");
+                body.set_xalign(0.0);
+                body.set_wrap(true);
+                v.append(&body);
+            }
+            let ws_name = self.wss.borrow().iter().find(|w| w.id == note.ws).map(|w| w.title.text().to_string()).unwrap_or_default();
+            let meta = Label::new(Some(&format!("{} \u{b7} {}", ws_name, notes::ago(note.at.elapsed()))));
+            meta.add_css_class("nm");
+            meta.set_xalign(0.0);
+            v.append(&meta);
+            b.set_child(Some(&v));
+            let (app, pop, tab) = (self.clone(), pop.clone(), note.tab);
+            b.connect_clicked(move |_| {
+                pop.popdown();
+                app.jump_to_tab(tab);
+            });
+            menu.append(&b);
+        }
+        show_menu(&pop, anchor, anchor.width() as f64 / 2.0, anchor.height() as f64, &menu);
+    }
+
     fn confirm(&self, title: &str, detail: &str, action: &str, then: impl FnOnce() + 'static) {
         let dialog = gtk4::AlertDialog::builder()
             .modal(true)
@@ -1021,6 +1246,7 @@ impl App {
         for p in ws.panes.borrow().iter() {
             p.kill_all();
         }
+        self.notes.borrow_mut().drop_ws(&ws.id);
         let was_selected = self.list.selected_row().map(|r| r.widget_name() == id).unwrap_or(false);
         self.list.remove(&ws.row);
         self.stack.remove(&ws.holder);
@@ -1142,7 +1368,16 @@ fn build_ui(app: &Application) {
     let bell = icon_button(Icon::Bell, 18, Some("Notifications"));
     let plus = icon_button(Icon::Plus, 18, Some("New workspace (Ctrl+Shift+N)"));
     header.pack_start(&toggle);
-    header.pack_start(&bell);
+    let bell_badge = Label::new(None);
+    bell_badge.add_css_class("bellbadge");
+    bell_badge.set_halign(gtk4::Align::End);
+    bell_badge.set_valign(gtk4::Align::Start);
+    bell_badge.set_visible(false);
+    bell_badge.set_can_target(false);
+    let bell_wrap = gtk4::Overlay::new();
+    bell_wrap.set_child(Some(&bell));
+    bell_wrap.add_overlay(&bell_badge);
+    header.pack_start(&bell_wrap);
     header.pack_start(&plus);
     let head_title = Label::new(Some("lmux"));
     head_title.add_css_class("headtitle");
@@ -1242,6 +1477,9 @@ fn build_ui(app: &Application) {
         next: Cell::new(0),
         quit_ok: Cell::new(false),
         last_saved: RefCell::new(String::new()),
+        notes: RefCell::new(notes::Store::default()),
+        gapp: app.clone(),
+        bell_badge: bell_badge.clone(),
     });
 
     {
@@ -1292,6 +1530,7 @@ fn build_ui(app: &Application) {
         let st = state.clone();
         glib::timeout_add_local(Duration::from_millis(1500), move || {
             st.refresh_meta();
+            st.refresh_notifications();
             glib::ControlFlow::Continue
         });
     }
@@ -1315,11 +1554,13 @@ fn build_ui(app: &Application) {
         window.connect_close_request(move |_| {
             if st.quit_ok.get() {
                 st.save_session(true);
+                let _ = std::fs::remove_file(ipc::socket_path());
                 return Propagation::Proceed;
             }
             let running: Vec<String> = st.wss.borrow().iter().flat_map(|w| App::running_in(w)).collect();
             if running.is_empty() || !config::current().window.confirm_close {
                 st.save_session(true);
+                let _ = std::fs::remove_file(ipc::socket_path());
                 return Propagation::Proceed;
             }
             let (st2, detail) = (st.clone(), format!("{} still running. Quitting will end it.", App::describe(&running)));
@@ -1329,6 +1570,52 @@ fn build_ui(app: &Application) {
             });
             Propagation::Stop
         });
+    }
+
+    {
+        let st = state.clone();
+        bell.connect_clicked(move |b| st.show_notes(b.upcast_ref()));
+    }
+    {
+        let st = state.clone();
+        window.connect_is_active_notify(move |w| {
+            if w.is_active() {
+                if let Some(id) = st.target_pane().and_then(|(_, p)| p.active_tab()).map(|t| t.id) {
+                    st.mark_tab_read(id);
+                }
+            }
+        });
+    }
+    {
+        let act = gio::SimpleAction::new("focus-note", Some(gtk4::glib::VariantTy::UINT64));
+        let st = state.clone();
+        act.connect_activate(move |_, p| {
+            if let Some(id) = p.and_then(|v| v.get::<u64>()) {
+                st.jump_to_note(id);
+            }
+        });
+        app.add_action(&act);
+    }
+    {
+        let (tx, rx) = async_channel::unbounded::<ipc::Request>();
+        let path = ipc::socket_path();
+        match ipc::bind(&path) {
+            Ok(listener) => {
+                terminal::set_child_env(vec![("LMUX_SOCKET".to_string(), path.to_string_lossy().into_owned())]);
+                ipc::serve(listener, move |r| {
+                    let _ = tx.send_blocking(r);
+                });
+                let st = state.clone();
+                glib::spawn_future_local(async move {
+                    while let Ok(req) = rx.recv().await {
+                        if let ipc::Request::Notify { tab, title, body } = req {
+                            st.add_note(tab, &title, &body, true);
+                        }
+                    }
+                });
+            }
+            Err(e) => eprintln!("lmux: notification socket unavailable: {e}"),
+        }
     }
 
     match saved {
@@ -1357,6 +1644,10 @@ fn build_ui(app: &Application) {
 }
 
 fn main() -> glib::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = ipc::try_run_cli(&args) {
+        return glib::ExitCode::from(code);
+    }
     let app = Application::builder().application_id("dev.lmux.app").build();
     app.connect_activate(build_ui);
     app.run()
