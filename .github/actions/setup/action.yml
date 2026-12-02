@@ -1,0 +1,38 @@
+name: Setup lmux build
+description: System packages, Zig (for libghostty-vt), and Rust with caching
+
+runs:
+  using: composite
+  steps:
+    - name: Install system dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential pkg-config \
+          libgtk-4-dev libpango1.0-dev libcairo2-dev libglib2.0-dev libfontconfig1-dev
+
+    - name: Install Zig 0.17.0
+      shell: bash
+      run: |
+        ZIG=zig-x86_64-linux-0.17.0
+        curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.17.0/$ZIG.tar.xz"
+        echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+        tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/$ZIG" >> "$GITHUB_PATH"
+
+    - name: Cache Zig build artifacts
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/zig
+          vendor/ghostty/.zig-cache
+        key: zig-${{ runner.os }}-${{ hashFiles('.gitmodules') }}-${{ github.sha }}
+        restore-keys: |
+          zig-${{ runner.os }}-${{ hashFiles('.gitmodules') }}-
+
+    - name: Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Rust cache
+      uses: swatinem/rust-cache@v2
