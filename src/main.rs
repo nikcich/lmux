@@ -2,6 +2,7 @@ mod config;
 mod icons;
 mod keys;
 mod pane;
+mod session;
 mod settings;
 mod term;
 mod terminal;
@@ -167,6 +168,7 @@ struct App {
     wss: RefCell<Vec<Rc<Ws>>>,
     next: Cell<u32>,
     quit_ok: Cell<bool>,
+    last_saved: RefCell<String>,
 }
 
 fn replace_widget(old: &Widget, new: &Widget) {
@@ -230,6 +232,10 @@ impl App {
     }
 
     fn add_workspace(self: &Rc<Self>) {
+        self.add_workspace_with(None);
+    }
+
+    fn add_workspace_with(self: &Rc<Self>, layout: Option<&session::Node>) -> Rc<Ws> {
         let n = self.next.get();
         self.next.set(n + 1);
         let id = format!("ws{n}");
@@ -331,14 +337,141 @@ impl App {
             row.add_controller(g);
         }
 
-        let pane = self.new_pane(&ws);
-        pane.add_tab();
-        holder.append(&pane.root);
         self.stack.add_named(&holder, Some(&id));
         self.list.append(&row);
+        match layout {
+            Some(node) => {
+                let w = self.build_node(&ws, node);
+                holder.append(&w);
+            }
+            None => {
+                let pane = self.new_pane(&ws);
+                pane.add_tab();
+                holder.append(&pane.root);
+            }
+        }
         self.list.select_row(Some(&row));
-        pane.focus_active();
+        if let Some(p) = self.active_pane(&ws) {
+            p.focus_active();
+        }
         self.renumber();
+        ws
+    }
+
+    fn new_paned(orient: Orientation) -> Paned {
+        let paned = Paned::new(orient);
+        paned.set_hexpand(true);
+        paned.set_vexpand(true);
+        paned.set_resize_start_child(true);
+        paned.set_resize_end_child(true);
+        paned.set_shrink_start_child(false);
+        paned.set_shrink_end_child(false);
+        paned.set_wide_handle(true);
+        paned
+    }
+
+    fn build_node(self: &Rc<Self>, ws: &Rc<Ws>, node: &session::Node) -> Widget {
+        match node {
+            session::Node::Pane { tabs, active } => {
+                let pane = self.new_pane(ws);
+                let mut ids = Vec::new();
+                for t in tabs {
+                    let tab = pane.add_tab_cwd(None, t.cwd.clone());
+                    if let Some(title) = &t.title {
+                        *tab.custom_title.borrow_mut() = Some(title.clone());
+                        tab.label.set_text(title);
+                    }
+                    ids.push(tab.id);
+                }
+                if let Some(id) = ids.get(*active) {
+                    pane.select_tab(*id);
+                }
+                pane.root.clone().upcast()
+            }
+            session::Node::Split { horizontal, ratio, a, b } => {
+                let orient = if *horizontal { Orientation::Horizontal } else { Orientation::Vertical };
+                let paned = Self::new_paned(orient);
+                paned.set_start_child(Some(&self.build_node(ws, a)));
+                paned.set_end_child(Some(&self.build_node(ws, b)));
+                let (p, r) = (paned.clone(), *ratio);
+                let tries = Cell::new(0);
+                glib::timeout_add_local(Duration::from_millis(40), move || {
+                    let size = if p.orientation() == Orientation::Horizontal { p.width() } else { p.height() };
+                    if size > 100 {
+                        p.set_position((size as f64 * r) as i32);
+                        return glib::ControlFlow::Break;
+                    }
+                    tries.set(tries.get() + 1);
+                    if tries.get() > 60 {
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+                paned.upcast()
+            }
+        }
+    }
+
+    fn capture_node(&self, ws: &Ws, w: &Widget) -> Option<session::Node> {
+        if let Some(p) = w.downcast_ref::<Paned>() {
+            let a = self.capture_node(ws, &p.start_child()?)?;
+            let b = self.capture_node(ws, &p.end_child()?)?;
+            let horizontal = p.orientation() == Orientation::Horizontal;
+            let total = if horizontal { p.width() } else { p.height() };
+            let ratio = if total > 0 { p.position() as f64 / total as f64 } else { 0.5 };
+            return Some(session::Node::Split { horizontal, ratio, a: Box::new(a), b: Box::new(b) });
+        }
+        let pane = ws.panes.borrow().iter().find(|p| p.root.upcast_ref::<Widget>() == w).cloned()?;
+        let tabs: Vec<session::TabState> = pane
+            .tabs
+            .borrow()
+            .iter()
+            .map(|t| session::TabState { title: t.custom_title.borrow().clone(), cwd: t.term.cwd() })
+            .collect();
+        if tabs.is_empty() {
+            return None;
+        }
+        Some(session::Node::Pane { tabs, active: pane.active_index() })
+    }
+
+    fn capture_session(&self) -> Option<session::Session> {
+        let wss = self.wss.borrow();
+        if wss.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for ws in wss.iter() {
+            let root = ws.holder.first_child()?;
+            let layout = self.capture_node(ws, &root)?;
+            out.push(session::WsState { name: ws.custom_title.borrow().clone(), color: ws.color.get(), layout });
+        }
+        Some(session::Session {
+            version: 1,
+            selected: self.list.selected_row().map(|r| r.index() as usize).unwrap_or(0),
+            sidebar: self.sidebar.is_visible(),
+            window: Some((self.window.width(), self.window.height())),
+            workspaces: out,
+        })
+    }
+
+    fn save_session(&self, quitting: bool) {
+        if !config::current().window.restore_session {
+            return;
+        }
+        match self.capture_session() {
+            Some(s) => {
+                let json = session::to_json(&s);
+                if *self.last_saved.borrow() != json {
+                    session::write(&json);
+                    *self.last_saved.borrow_mut() = json;
+                }
+            }
+            None if quitting => {
+                let _ = std::fs::remove_file(session::path());
+            }
+            None => {}
+        }
     }
 
     fn set_color(&self, ws: &Ws, c: Option<usize>) {
@@ -742,12 +875,15 @@ fn build_ui(app: &Application) {
         config::subscribe(apply);
     }
 
+    let restore = config::current().window.restore_session && std::env::var_os("LMUX_NO_RESTORE").is_none();
+    let saved = if restore { session::load() } else { None };
     let (win_w, win_h) = std::env::var("LMUX_WINDOW_SIZE")
         .ok()
         .and_then(|v| {
             let (w, h) = v.split_once('x')?;
             Some((w.parse().ok()?, h.parse().ok()?))
         })
+        .or_else(|| saved.as_ref().and_then(|s| s.window).filter(|(w, h)| *w >= 600 && *h >= 400 && *w <= 8000 && *h <= 6000))
         .unwrap_or((1300, 800));
     let window = ApplicationWindow::builder().application(app).title("lmux").default_width(win_w).default_height(win_h).build();
 
@@ -856,6 +992,7 @@ fn build_ui(app: &Application) {
         wss: RefCell::new(Vec::new()),
         next: Cell::new(0),
         quit_ok: Cell::new(false),
+        last_saved: RefCell::new(String::new()),
     });
 
     {
@@ -971,15 +1108,48 @@ fn build_ui(app: &Application) {
         window.add_controller(keys);
     }
 
-    state.add_workspace();
-    if std::env::var("LMUX_DEMO").is_ok() {
-        state.add_workspace();
-        state.add_workspace();
-        let ws = state.selected().unwrap();
-        let first = ws.panes.borrow()[0].clone();
-        first.add_tab();
-        first.add_tab();
-        state.split(&ws, &first, Orientation::Horizontal);
+    {
+        let st = state.clone();
+        window.connect_close_request(move |_| {
+            if st.quit_ok.get() {
+                st.save_session(true);
+                return Propagation::Proceed;
+            }
+            let running: Vec<String> = st.wss.borrow().iter().flat_map(|w| App::running_in(w)).collect();
+            if running.is_empty() || !config::current().window.confirm_close {
+                st.save_session(true);
+                return Propagation::Proceed;
+            }
+            let (st2, detail) = (st.clone(), format!("{} still running. Quitting will end it.", App::describe(&running)));
+            st.confirm("Quit lmux?", &detail, "Quit", move || {
+                st2.quit_ok.set(true);
+                st2.window.close();
+            });
+            Propagation::Stop
+        });
+    }
+
+    match saved {
+        Some(sess) => {
+            for w in &sess.workspaces {
+                let ws = state.add_workspace_with(Some(&w.layout));
+                *ws.custom_title.borrow_mut() = w.name.clone();
+                state.set_color(&ws, w.color.filter(|c| *c < PALETTE.len()));
+            }
+            state.select(sess.selected);
+            if !sess.sidebar {
+                state.sidebar.set_visible(false);
+            }
+            state.refresh_meta();
+        }
+        None => state.add_workspace(),
+    }
+    {
+        let st = state.clone();
+        glib::timeout_add_local(Duration::from_secs(3), move || {
+            st.save_session(false);
+            glib::ControlFlow::Continue
+        });
     }
     window.present();
 }

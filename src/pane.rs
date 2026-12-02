@@ -987,6 +987,11 @@ impl Pane {
         self.select_tab(id);
     }
 
+    pub fn active_index(&self) -> usize {
+        let tabs = self.tabs.borrow();
+        tabs.iter().position(|t| t.id == self.active.get()).unwrap_or(0)
+    }
+
     pub fn active_tab(&self) -> Option<Rc<Tab>> {
         let tabs = self.tabs.borrow();
         tabs.iter().find(|t| t.id == self.active.get()).or(tabs.first()).cloned()
