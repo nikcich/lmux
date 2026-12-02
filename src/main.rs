@@ -1,0 +1,850 @@
+mod icons;
+mod keys;
+mod pane;
+mod term;
+mod terminal;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk4::glib::{self, Propagation};
+use gtk4::prelude::*;
+use gtk4::{
+    gdk, gio, Application, Entry, GestureClick, ApplicationWindow, Box as GBox, EventControllerKey, HeaderBar,
+    Image, Label, ListBox, ListBoxRow, Orientation, Paned, PropagationPhase, ScrolledWindow, Stack,
+    Widget,
+};
+
+use icons::{icon_button, icon_widget, Icon};
+use pane::{menu_item, new_menu_popover, show_menu, Callbacks, Edge, Pane};
+
+const PALETTE: [(&str, &str); 8] = [
+    ("Blue", "#4aa3ff"),
+    ("Green", "#3ddc84"),
+    ("Orange", "#ff9f43"),
+    ("Purple", "#a78bfa"),
+    ("Pink", "#f472b6"),
+    ("Teal", "#2dd4bf"),
+    ("Yellow", "#f7c948"),
+    ("Red", "#ff6b6b"),
+];
+
+const CSS: &str = "
+* { outline: none; }
+window, .background { background: #262622; font-family: 'Inter', 'Noto Sans', sans-serif; font-size: 13px; }
+
+headerbar { background: #1b1b19; background-image: none; border: none; border-bottom: 1px solid #141412; box-shadow: none; min-height: 44px; padding: 0 12px; color: #8d8d83; }
+headerbar button { color: #8d8d83; background: transparent; box-shadow: none; border: none; min-height: 28px; min-width: 28px; padding: 0; margin: 0 2px; border-radius: 8px; transition: background-color 120ms ease-out, color 120ms ease-out; }
+headerbar button:hover { background: #2b2b28; color: #f0f0e8; }
+headerbar button:active { background: #33332f; }
+headerbar button.winclose:hover { background: #e5484d; color: #ffffff; }
+.headtitle { color: #ececE4; font-weight: 600; font-size: 13px; }
+.headsub { color: #6f6f66; font-size: 12px; }
+.headicon { color: #6f6f66; }
+
+.sidebar { background: #1b1b19; min-width: 236px; border-right: 1px solid #141412; }
+.sidebar list, .sidebar scrolledwindow { background: transparent; }
+.sidebar list { padding: 2px 0 8px 0; }
+.sidehead { padding: 12px 18px 6px 18px; }
+.sidetitle { font-size: 11px; font-weight: 600; letter-spacing: 0.6px; color: #6f6f66; }
+.sidecount { font-size: 11px; font-weight: 600; color: #5f5f57; background: #242421; border-radius: 8px; padding: 1px 7px; }
+.sidebar row { padding: 0; margin: 1px 8px; border-radius: 8px; background: transparent; transition: background-color 120ms ease-out; }
+.sidebar row:hover { background: #242421; }
+.sidebar row:selected { background: rgba(10, 132, 255, 0.30); }
+.ws { padding: 9px 10px 9px 14px; }
+.ribbon { background: transparent; border-radius: 1px; min-width: 2px; }
+row:selected .ws .wstitle { font-weight: 600; font-size: 13px; color: #ececE4; }
+.ws .wsmeta { font-size: 11.5px; color: #858579; }
+.ws .wsbranch { color: #858579; }
+row:selected .ws .wstitle { color: #ffffff; }
+row:selected .ws .wsmeta, row:selected .ws .wsbranch { color: rgba(255, 255, 255, 0.7); }
+.wshint { font-size: 11px; font-weight: 500; color: #5f5f57; transition: opacity 120ms ease-out; }
+row:selected .wshint { color: rgba(255, 255, 255, 0.6); }
+.wsclose { min-height: 22px; min-width: 22px; padding: 0; margin: 0; border-radius: 7px; background: transparent; border: none; box-shadow: none; color: #8d8d83; opacity: 0; transition: opacity 120ms ease-out, background-color 120ms ease-out; }
+row:hover .wsclose { opacity: 0.8; }
+row:hover .wshint { opacity: 0; }
+row:selected .wsclose { color: #ffffff; }
+.wsclose:hover { opacity: 1; background: rgba(255, 255, 255, 0.16); }
+.newws { margin: 4px 8px 10px 8px; padding: 8px 12px; border-radius: 10px; background: transparent; color: #8d8d83; border: 1px dashed #34342f; box-shadow: none; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
+.newws:hover { background: #242421; color: #ececE4; border-color: #4a4a44; }
+
+.ribbon.c0 { background: #4aa3ff; }
+.tabmenu button.swatch.c0, .tabmenu button.swatch.c0:hover { background: #4aa3ff; }
+.ribbon.c1 { background: #3ddc84; }
+.tabmenu button.swatch.c1, .tabmenu button.swatch.c1:hover { background: #3ddc84; }
+.ribbon.c2 { background: #ff9f43; }
+.tabmenu button.swatch.c2, .tabmenu button.swatch.c2:hover { background: #ff9f43; }
+.ribbon.c3 { background: #a78bfa; }
+.tabmenu button.swatch.c3, .tabmenu button.swatch.c3:hover { background: #a78bfa; }
+.ribbon.c4 { background: #f472b6; }
+.tabmenu button.swatch.c4, .tabmenu button.swatch.c4:hover { background: #f472b6; }
+.ribbon.c5 { background: #2dd4bf; }
+.tabmenu button.swatch.c5, .tabmenu button.swatch.c5:hover { background: #2dd4bf; }
+.ribbon.c6 { background: #f7c948; }
+.tabmenu button.swatch.c6, .tabmenu button.swatch.c6:hover { background: #f7c948; }
+.ribbon.c7 { background: #ff6b6b; }
+.tabmenu button.swatch.c7, .tabmenu button.swatch.c7:hover { background: #ff6b6b; }
+
+.menulabel { font-size: 11px; font-weight: 600; letter-spacing: 0.4px; color: #7a7a70; padding: 8px 12px 4px 12px; }
+.swatches { padding: 2px 12px 8px 12px; }
+.tabmenu button.swatch { min-width: 18px; min-height: 18px; padding: 0; margin: 0; border-radius: 9px; border: none; box-shadow: none; background-image: none; transition: box-shadow 100ms ease-out; }
+.tabmenu button.swatch:hover { box-shadow: 0 0 0 2px #3a3a36; }
+.tabmenu button.swatch.sel { box-shadow: 0 0 0 2px #2a2a27, 0 0 0 3.5px #ececE4; }
+.tabmenu button.swatch.cnone, .tabmenu button.swatch.cnone:hover { background: transparent; border: 1.5px dashed #5a5a52; }
+
+.panebar { background: #1b1b19; min-height: 40px; padding: 0 8px 0 6px; border-bottom: none; }
+.panetab { padding: 0 8px 0 12px; margin: 6px 2px 0 2px; background: transparent; color: #8d8d83; border-radius: 9px 9px 0 0; min-height: 34px; font-size: 13px; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out; }
+.panetab:hover { background: #232321; color: #c8c8be; }
+.panetab.active { background: #262622; color: #ececE4; }
+.pane.focused .panetab.active { box-shadow: inset 0 2px 0 #0a84ff; }
+.panetab.drop-before { box-shadow: inset 3px 0 0 #0a84ff; }
+.panetab.drop-after { box-shadow: inset -3px 0 0 #0a84ff; }
+.tabclose { min-height: 20px; min-width: 20px; padding: 0; margin: 0 0 0 2px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: #8d8d83; opacity: 0; transition: opacity 120ms ease-out, background-color 120ms ease-out; }
+.panetab:hover .tabclose, .panetab.active .tabclose { opacity: 0.7; }
+.panetab .tabclose:hover { opacity: 1; background: #34342f; color: #ffffff; }
+.barbtn { min-height: 28px; min-width: 28px; padding: 0; margin: 6px 1px; color: #8d8d83; border-radius: 8px; background: transparent; border: none; box-shadow: none; transition: background-color 120ms ease-out, color 120ms ease-out; }
+.barbtn:hover { background: #2b2b28; color: #f0f0e8; }
+.barbtn:active { background: #33332f; }
+
+paned > separator { background-color: #1b1b19; background-image: none; min-width: 6px; min-height: 6px; border: none; box-shadow: none; }
+paned > separator.wide { background-color: #1b1b19; background-image: none; box-shadow: none; }
+
+popover.background { background: transparent; box-shadow: none; border: none; padding: 0; margin: 0; }
+popover.background > contents { background: #2a2a27; border: 1px solid #3a3a36; border-radius: 12px; box-shadow: none; padding: 6px; margin: 0; }
+popover.background > arrow { background: transparent; border: none; min-width: 0; min-height: 0; }
+.tabmenu button { padding: 7px 12px; border-radius: 6px; min-height: 0; color: #dcdcd2; font-size: 13px; font-weight: 500; transition: none; }
+.tabmenu button:hover { background: rgba(10, 132, 255, 0.45); color: #ffffff; }
+.tabmenu button:disabled { color: #6a6a62; background: transparent; }
+.searchbar { background: #2a2a27; border: 1px solid #3a3a36; border-radius: 12px; padding: 5px 6px 5px 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
+.searchbar entry { min-height: 28px; padding: 0 10px; border-radius: 8px; background: #1f1f1d; border: none; box-shadow: none; color: #ececE4; }
+.searchcount { font-size: 12px; color: #858579; padding: 0 6px; }
+.menuhint { font-size: 11px; font-weight: 500; color: #7a7a70; }
+.tabmenu button:hover .menuhint { color: rgba(255, 255, 255, 0.72); }
+.tabmenu button:disabled .menuhint { color: #55554e; }
+.tabmenu separator { background: #3a3a36; min-height: 1px; margin: 6px 8px; }
+.tabmenu entry { margin: 4px; min-height: 32px; padding: 0 10px; border-radius: 8px; }
+";
+
+struct Ws {
+    id: String,
+    holder: GBox,
+    row: ListBoxRow,
+    title: Label,
+    meta: Label,
+    branch_icon: Widget,
+    hint: Label,
+    ribbon: GBox,
+    custom_title: RefCell<Option<String>>,
+    color: Cell<Option<usize>>,
+    panes: RefCell<Vec<Rc<Pane>>>,
+    fallback: String,
+}
+
+struct App {
+    window: ApplicationWindow,
+    stack: Stack,
+    list: ListBox,
+    sidebar: GBox,
+    head_title: Label,
+    head_sub: Label,
+    count: Label,
+    wss: RefCell<Vec<Rc<Ws>>>,
+    next: Cell<u32>,
+}
+
+fn replace_widget(old: &Widget, new: &Widget) {
+    let Some(parent) = old.parent() else { return };
+    if let Some(p) = parent.downcast_ref::<Paned>() {
+        if p.start_child().as_ref() == Some(old) {
+            p.set_start_child(None::<&Widget>);
+            p.set_start_child(Some(new));
+        } else {
+            p.set_end_child(None::<&Widget>);
+            p.set_end_child(Some(new));
+        }
+    } else if let Some(b) = parent.downcast_ref::<GBox>() {
+        b.remove(old);
+        b.append(new);
+    }
+}
+
+fn nice_path(p: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if p == h => "~".into(),
+        Ok(h) if p.starts_with(&format!("{h}/")) => format!("~{}", &p[h.len()..]),
+        _ => p.into(),
+    }
+}
+
+fn git_info(cwd: &str) -> Option<String> {
+    let run = |args: &[&str]| {
+        std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().ok()
+    };
+    let out = run(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let dirty = run(&["status", "--porcelain", "-uno"]).map(|o| !o.stdout.is_empty()).unwrap_or(false);
+    Some(if dirty { format!("{branch}*") } else { branch })
+}
+
+impl App {
+    fn selected(&self) -> Option<Rc<Ws>> {
+        let row = self.list.selected_row()?;
+        let id = row.widget_name();
+        self.wss.borrow().iter().find(|w| w.id == id.as_str()).cloned()
+    }
+
+    fn new_pane(self: &Rc<Self>, ws: &Rc<Ws>) -> Rc<Pane> {
+        let (a1, w1) = (self.clone(), ws.clone());
+        let (a2, w2) = (self.clone(), ws.clone());
+        let (a3, w3) = (self.clone(), ws.clone());
+        let cb = Rc::new(Callbacks {
+            on_empty: Box::new(move |p| a1.close_pane(&w1, p)),
+            on_split: Box::new(move |p, o| a2.split(&w2, p, o)),
+            on_drop_edge: Box::new(move |p, e, id| a3.drop_edge(&w3, p, e, id)),
+        });
+        let pane = pane::Pane::new(cb);
+        ws.panes.borrow_mut().push(pane.clone());
+        pane
+    }
+
+    fn add_workspace(self: &Rc<Self>) {
+        let n = self.next.get();
+        self.next.set(n + 1);
+        let id = format!("ws{n}");
+
+        let holder = GBox::new(Orientation::Vertical, 0);
+        holder.set_hexpand(true);
+        holder.set_vexpand(true);
+
+        let fallback = format!("Terminal {}", n + 1);
+
+        let title = Label::new(Some(&fallback));
+        title.add_css_class("wstitle");
+        title.set_xalign(0.0);
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+        let branch_icon = icon_widget(Icon::Branch, 12);
+        branch_icon.add_css_class("wsbranch");
+        branch_icon.set_visible(false);
+        let meta = Label::new(None);
+        meta.add_css_class("wsmeta");
+        meta.set_xalign(0.0);
+        meta.set_hexpand(true);
+        meta.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        let meta_row = GBox::new(Orientation::Horizontal, 5);
+        meta_row.append(&branch_icon);
+        meta_row.append(&meta);
+
+        let text = GBox::new(Orientation::Vertical, 1);
+        text.set_hexpand(true);
+        text.set_halign(gtk4::Align::Fill);
+        text.set_valign(gtk4::Align::Center);
+        text.append(&title);
+        text.append(&meta_row);
+
+        let hint = Label::new(None);
+        hint.add_css_class("wshint");
+        hint.set_width_chars(3);
+        hint.set_xalign(1.0);
+        let close = icon_button(Icon::Close, 12, Some("Close workspace"));
+        close.add_css_class("wsclose");
+        close.set_halign(gtk4::Align::End);
+        {
+            let (app, id) = (self.clone(), id.clone());
+            close.connect_clicked(move |_| app.remove_workspace(&id));
+        }
+        let trailing = gtk4::Overlay::new();
+        trailing.set_child(Some(&hint));
+        trailing.add_overlay(&close);
+        trailing.set_valign(gtk4::Align::Center);
+
+        let card = GBox::new(Orientation::Horizontal, 9);
+        card.add_css_class("ws");
+        card.append(&text);
+        card.append(&trailing);
+
+        let ribbon = GBox::new(Orientation::Vertical, 0);
+        ribbon.add_css_class("ribbon");
+        ribbon.set_halign(gtk4::Align::Start);
+        ribbon.set_valign(gtk4::Align::Fill);
+        ribbon.set_margin_start(4);
+        ribbon.set_margin_top(6);
+        ribbon.set_margin_bottom(6);
+        ribbon.set_size_request(2, -1);
+        ribbon.set_can_target(false);
+        let overlay = gtk4::Overlay::new();
+        overlay.set_child(Some(&card));
+        overlay.add_overlay(&ribbon);
+
+        let row = ListBoxRow::new();
+        row.set_child(Some(&overlay));
+        row.set_widget_name(&id);
+
+        let ws = Rc::new(Ws {
+            id: id.clone(),
+            holder: holder.clone(),
+            row: row.clone(),
+            title,
+            meta,
+            branch_icon: branch_icon.upcast(),
+            hint,
+            ribbon,
+            custom_title: RefCell::new(None),
+            color: Cell::new(None),
+            panes: RefCell::new(Vec::new()),
+            fallback,
+        });
+        self.wss.borrow_mut().push(ws.clone());
+        self.set_color(&ws, Some((n as usize) % PALETTE.len()));
+        {
+            let g = GestureClick::new();
+            g.set_button(3);
+            let (app, wk) = (self.clone(), Rc::downgrade(&ws));
+            g.connect_pressed(move |g, _, x, y| {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(ws) = wk.upgrade() {
+                    app.show_ws_menu(&ws, x, y);
+                }
+            });
+            row.add_controller(g);
+        }
+
+        let pane = self.new_pane(&ws);
+        pane.add_tab();
+        holder.append(&pane.root);
+        self.stack.add_named(&holder, Some(&id));
+        self.list.append(&row);
+        self.list.select_row(Some(&row));
+        pane.focus_active();
+        self.renumber();
+    }
+
+    fn set_color(&self, ws: &Ws, c: Option<usize>) {
+        for i in 0..PALETTE.len() {
+            ws.ribbon.remove_css_class(&format!("c{i}"));
+        }
+        if let Some(i) = c {
+            ws.ribbon.add_css_class(&format!("c{i}"));
+        }
+        ws.color.set(c);
+    }
+
+    fn show_ws_menu(self: &Rc<Self>, ws: &Rc<Ws>, x: f64, y: f64) {
+        let pop = new_menu_popover(ws.row.upcast_ref(), x, y);
+        let menu = GBox::new(Orientation::Vertical, 0);
+        menu.add_css_class("tabmenu");
+        menu.set_width_request(220);
+
+        let rename = gtk4::Button::with_label("Rename workspace…");
+        rename.add_css_class("flat");
+        if let Some(l) = rename.child().and_then(|c| c.downcast::<Label>().ok()) {
+            l.set_xalign(0.0);
+        }
+        {
+            let (menu, pop, ws, app) = (menu.clone(), pop.clone(), ws.clone(), self.clone());
+            rename.connect_clicked(move |_| {
+                while let Some(c) = menu.first_child() {
+                    menu.remove(&c);
+                }
+                let entry = Entry::new();
+                entry.set_text(&ws.title.text());
+                entry.set_width_chars(24);
+                entry.set_placeholder_text(Some("Workspace name (empty resets)"));
+                menu.append(&entry);
+                entry.grab_focus();
+                entry.select_region(0, -1);
+                let (pop, ws, app) = (pop.clone(), ws.clone(), app.clone());
+                entry.connect_activate(move |e| {
+                    let t = e.text().trim().to_string();
+                    *ws.custom_title.borrow_mut() = if t.is_empty() { None } else { Some(t) };
+                    app.refresh_meta();
+                    pop.popdown();
+                });
+            });
+        }
+        menu.append(&rename);
+
+        let color_label = Label::new(Some("Color"));
+        color_label.add_css_class("menulabel");
+        color_label.set_xalign(0.0);
+        menu.append(&color_label);
+        let swatches = GBox::new(Orientation::Horizontal, 7);
+        swatches.add_css_class("swatches");
+        let current = ws.color.get();
+        let mut options: Vec<Option<usize>> = (0..PALETTE.len()).map(Some).collect();
+        options.push(None);
+        for opt in options {
+            let b = gtk4::Button::new();
+            b.add_css_class("swatch");
+            b.set_focus_on_click(false);
+            match opt {
+                Some(i) => {
+                    b.add_css_class(&format!("c{i}"));
+                    b.set_tooltip_text(Some(PALETTE[i].0));
+                }
+                None => {
+                    b.add_css_class("cnone");
+                    b.set_tooltip_text(Some("No color"));
+                }
+            }
+            if opt == current {
+                b.add_css_class("sel");
+            }
+            let (app, ws, pop) = (self.clone(), ws.clone(), pop.clone());
+            b.connect_clicked(move |_| {
+                app.set_color(&ws, opt);
+                pop.popdown();
+            });
+            swatches.append(&b);
+        }
+        menu.append(&swatches);
+        menu.append(&gtk4::Separator::new(Orientation::Horizontal));
+
+        let id = ws.id.clone();
+        let (a1, id1) = (self.clone(), id.clone());
+        menu.append(&menu_item("Close workspace", true, &pop, move || a1.remove_workspace(&id1)));
+        let others: Vec<String> = self.wss.borrow().iter().filter(|w| w.id != id).map(|w| w.id.clone()).collect();
+        let a2 = self.clone();
+        menu.append(&menu_item("Close other workspaces", !others.is_empty(), &pop, move || {
+            for o in &others {
+                a2.remove_workspace(o);
+            }
+        }));
+
+        show_menu(&pop, ws.row.upcast_ref(), x, y, &menu);
+    }
+
+    fn renumber(&self) {
+        let wss = self.wss.borrow();
+        self.count.set_text(&wss.len().to_string());
+        for (i, w) in wss.iter().enumerate() {
+            w.hint.set_text(&if i < 9 { format!("⌥{}", i + 1) } else { String::new() });
+        }
+    }
+
+    fn place_beside(&self, target: &Rc<Pane>, newp: &Rc<Pane>, orient: Orientation, before: bool) {
+        let paned = Paned::new(orient);
+        paned.set_hexpand(true);
+        paned.set_vexpand(true);
+        paned.set_resize_start_child(true);
+        paned.set_resize_end_child(true);
+        paned.set_shrink_start_child(false);
+        paned.set_shrink_end_child(false);
+        paned.set_wide_handle(true);
+        replace_widget(target.root.upcast_ref(), paned.upcast_ref());
+        if before {
+            paned.set_start_child(Some(&newp.root));
+            paned.set_end_child(Some(&target.root));
+        } else {
+            paned.set_start_child(Some(&target.root));
+            paned.set_end_child(Some(&newp.root));
+        }
+        let p = paned.clone();
+        let tries = Cell::new(0);
+        glib::timeout_add_local(Duration::from_millis(40), move || {
+            let size = if p.orientation() == Orientation::Horizontal { p.width() } else { p.height() };
+            if size > 100 {
+                p.set_position(size / 2);
+                return glib::ControlFlow::Break;
+            }
+            tries.set(tries.get() + 1);
+            if tries.get() > 50 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn split(self: &Rc<Self>, ws: &Rc<Ws>, pane: &Rc<Pane>, orient: Orientation) {
+        let newp = self.new_pane(ws);
+        let cwd = pane.active_tab().and_then(|t| t.term.cwd());
+        newp.add_tab_cwd(None, cwd);
+        self.place_beside(pane, &newp, orient, false);
+        newp.focus_active();
+    }
+
+    fn drop_edge(self: &Rc<Self>, ws: &Rc<Ws>, target: &Rc<Pane>, edge: Edge, id: u64) {
+        let Some((_, src)) = pane::lookup(id) else { return };
+        if Rc::ptr_eq(&src, target) && src.tabs.borrow().len() <= 1 {
+            return;
+        }
+        let (orient, before) = match edge {
+            Edge::Left => (Orientation::Horizontal, true),
+            Edge::Right => (Orientation::Horizontal, false),
+            Edge::Top => (Orientation::Vertical, true),
+            _ => (Orientation::Vertical, false),
+        };
+        let Some(tab) = src.detach_tab(id) else { return };
+        let newp = self.new_pane(ws);
+        self.place_beside(target, &newp, orient, before);
+        newp.adopt(tab);
+    }
+
+    fn close_pane(self: &Rc<Self>, ws: &Rc<Ws>, pane: &Rc<Pane>) {
+        {
+            let mut panes = ws.panes.borrow_mut();
+            match panes.iter().position(|p| Rc::ptr_eq(p, pane)) {
+                Some(i) => panes.remove(i),
+                None => return,
+            };
+        }
+        pane.kill_all();
+
+        let root = pane.root.clone();
+        let parent = root.parent();
+        match parent.as_ref().and_then(|p| p.downcast_ref::<Paned>()) {
+            Some(paned) => {
+                let start = paned.start_child();
+                let end = paned.end_child();
+                let sibling = if start.as_ref() == Some(root.upcast_ref()) { end } else { start };
+                paned.set_start_child(None::<&Widget>);
+                paned.set_end_child(None::<&Widget>);
+                if let Some(sib) = sibling {
+                    replace_widget(paned.upcast_ref(), &sib);
+                    let target = ws.panes.borrow().iter().find(|p| {
+                        let r: &Widget = p.root.upcast_ref();
+                        r == &sib || r.is_ancestor(&sib)
+                    }).cloned();
+                    if let Some(p) = target {
+                        p.focus_active();
+                    }
+                }
+            }
+            None => self.remove_workspace(&ws.id),
+        }
+    }
+
+    fn remove_workspace(self: &Rc<Self>, id: &str) {
+        let idx = match self.wss.borrow().iter().position(|w| w.id == id) {
+            Some(i) => i,
+            None => return,
+        };
+        let ws = self.wss.borrow_mut().remove(idx);
+        for p in ws.panes.borrow().iter() {
+            p.kill_all();
+        }
+        let was_selected = self.list.selected_row().map(|r| r.widget_name() == id).unwrap_or(false);
+        self.list.remove(&ws.row);
+        self.stack.remove(&ws.holder);
+        let len = self.wss.borrow().len();
+        self.renumber();
+        if len == 0 {
+            self.window.close();
+        } else if was_selected {
+            self.select(idx.saturating_sub(1).min(len - 1));
+        }
+    }
+
+    fn select(&self, idx: usize) {
+        if let Some(row) = self.list.row_at_index(idx as i32) {
+            self.list.select_row(Some(&row));
+        }
+    }
+
+    fn focus_current(&self) {
+        if let Some(ws) = self.selected() {
+            if let Some(p) = self.active_pane(&ws) {
+                p.focus_active();
+            }
+        }
+    }
+
+    fn focused_pane(&self) -> Option<Rc<Pane>> {
+        let ws = self.selected()?;
+        let mut w = gtk4::prelude::GtkWindowExt::focus(&self.window);
+        while let Some(cur) = w {
+            if cur.has_css_class("pane") {
+                return ws.panes.borrow().iter().find(|p| p.root.upcast_ref::<Widget>() == &cur).cloned();
+            }
+            w = cur.parent();
+        }
+        None
+    }
+
+    fn active_pane(&self, ws: &Ws) -> Option<Rc<Pane>> {
+        let panes = ws.panes.borrow();
+        panes.iter().find(|p| p.has_focus()).or(panes.first()).cloned()
+    }
+
+    fn refresh_meta(self: &Rc<Self>) {
+        let selected = self.selected().map(|w| w.id.clone());
+        for ws in self.wss.borrow().clone() {
+            let Some(pane) = self.active_pane(&ws) else { continue };
+            let Some(tab) = pane.active_tab() else { continue };
+            let title = tab.custom_title.borrow().clone().unwrap_or_else(|| tab.term.title());
+            let shown = ws.custom_title.borrow().clone().unwrap_or_else(|| if title.is_empty() { ws.fallback.clone() } else { title.clone() });
+            ws.title.set_text(&shown);
+            let Some(pid) = tab.term.pid else { continue };
+            let is_sel = selected.as_deref() == Some(ws.id.as_str());
+            let app = self.clone();
+            glib::spawn_future_local(async move {
+                let info = gio::spawn_blocking(move || {
+                    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.to_string_lossy().into_owned();
+                    let branch = git_info(&cwd);
+                    Some((cwd, branch))
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some((cwd, branch)) = info {
+                    let path = nice_path(&cwd);
+                    let meta = match &branch {
+                        Some(b) => format!("{b} · {path}"),
+                        None => path.clone(),
+                    };
+                    ws.meta.set_text(&meta);
+                    ws.branch_icon.set_visible(branch.is_some());
+                    if is_sel {
+                        app.head_title.set_text(&ws.title.text());
+                        app.head_sub.set_text(&path);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn build_ui(app: &Application) {
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(true);
+    }
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_data(CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_USER);
+    }
+
+    let window = ApplicationWindow::builder().application(app).title("lmux").default_width(1300).default_height(800).build();
+
+    let header = HeaderBar::new();
+    header.set_show_title_buttons(false);
+    let toggle = icon_button(Icon::Sidebar, 18, Some("Toggle sidebar (Ctrl+Shift+B)"));
+    let bell = icon_button(Icon::Bell, 18, Some("Notifications"));
+    let plus = icon_button(Icon::Plus, 18, Some("New workspace (Ctrl+Shift+N)"));
+    header.pack_start(&toggle);
+    header.pack_start(&bell);
+    header.pack_start(&plus);
+    let head_title = Label::new(Some("lmux"));
+    head_title.add_css_class("headtitle");
+    let head_sub = Label::new(None);
+    head_sub.add_css_class("headsub");
+    let tbox = GBox::new(Orientation::Horizontal, 8);
+    let folder = Image::from_icon_name("folder-symbolic");
+    folder.add_css_class("headicon");
+    tbox.append(&folder);
+    tbox.append(&head_title);
+    tbox.append(&head_sub);
+    header.set_title_widget(Some(&tbox));
+    let win_close = icon_button(Icon::Close, 16, Some("Close"));
+    win_close.add_css_class("winclose");
+    let win_max = icon_button(Icon::Maximize, 16, Some("Maximize"));
+    let win_min = icon_button(Icon::Minimize, 16, Some("Minimize"));
+    header.pack_end(&win_close);
+    header.pack_end(&win_max);
+    header.pack_end(&win_min);
+    {
+        let w = window.clone();
+        win_close.connect_clicked(move |_| w.close());
+        let w = window.clone();
+        win_min.connect_clicked(move |_| w.minimize());
+        let w = window.clone();
+        win_max.connect_clicked(move |_| {
+            if w.is_maximized() {
+                w.unmaximize();
+            } else {
+                w.maximize();
+            }
+        });
+    }
+    window.set_titlebar(Some(&header));
+
+    let root = GBox::new(Orientation::Horizontal, 0);
+    let sidebar = GBox::new(Orientation::Vertical, 0);
+    sidebar.add_css_class("sidebar");
+    sidebar.set_hexpand(false);
+    sidebar.set_halign(gtk4::Align::Start);
+    sidebar.set_width_request(236);
+    let list = ListBox::new();
+    list.set_selection_mode(gtk4::SelectionMode::Single);
+    let scroller = ScrolledWindow::new();
+    scroller.set_vexpand(true);
+    scroller.set_hscrollbar_policy(gtk4::PolicyType::Never);
+    scroller.set_child(Some(&list));
+
+    let side_head = GBox::new(Orientation::Horizontal, 8);
+    side_head.add_css_class("sidehead");
+    let side_title = Label::new(Some("Workspaces"));
+    side_title.add_css_class("sidetitle");
+    side_title.set_xalign(0.0);
+    side_title.set_hexpand(true);
+    let count = Label::new(Some("0"));
+    count.add_css_class("sidecount");
+    side_head.append(&side_title);
+    side_head.append(&count);
+
+    let new_ws = gtk4::Button::new();
+    new_ws.add_css_class("newws");
+    new_ws.set_focus_on_click(false);
+    new_ws.set_tooltip_text(Some("New workspace (Ctrl+Shift+N)"));
+    let new_inner = GBox::new(Orientation::Horizontal, 8);
+    new_inner.append(&icon_widget(Icon::Plus, 14));
+    let new_label = Label::new(Some("New workspace"));
+    new_label.set_xalign(0.0);
+    new_inner.append(&new_label);
+    new_ws.set_child(Some(&new_inner));
+
+    sidebar.append(&side_head);
+    sidebar.append(&scroller);
+    sidebar.append(&new_ws);
+
+    let stack = Stack::new();
+    stack.set_hexpand(true);
+    stack.set_vexpand(true);
+    root.append(&sidebar);
+    root.append(&stack);
+    window.set_child(Some(&root));
+
+    let state = Rc::new(App {
+        window: window.clone(),
+        stack: stack.clone(),
+        list: list.clone(),
+        sidebar: sidebar.clone(),
+        head_title,
+        head_sub,
+        count,
+        wss: RefCell::new(Vec::new()),
+        next: Cell::new(0),
+    });
+
+    {
+        let st = state.clone();
+        list.connect_row_selected(move |_, row| {
+            if let Some(row) = row {
+                st.stack.set_visible_child_name(&row.widget_name());
+                st.focus_current();
+                st.refresh_meta();
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        plus.connect_clicked(move |_| st.add_workspace());
+        let st = state.clone();
+        new_ws.connect_clicked(move |_| st.add_workspace());
+    }
+    {
+        let st = state.clone();
+        toggle.connect_clicked(move |_| st.sidebar.set_visible(!st.sidebar.is_visible()));
+    }
+
+    {
+        let st = state.clone();
+        glib::timeout_add_local(Duration::from_millis(1500), move || {
+            st.refresh_meta();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    {
+        let st = state.clone();
+        let keys = EventControllerKey::new();
+        keys.set_propagation_phase(PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            let len = st.wss.borrow().len();
+            if ctrl && shift {
+                match key {
+                    gdk::Key::N | gdk::Key::n => {
+                        st.add_workspace();
+                        return Propagation::Stop;
+                    }
+                    gdk::Key::T | gdk::Key::t => {
+                        if let Some(p) = st.focused_pane() {
+                            p.add_tab();
+                        }
+                        return Propagation::Stop;
+                    }
+                    gdk::Key::W | gdk::Key::w => {
+                        if let Some(p) = st.focused_pane() {
+                            p.close_active_tab();
+                        }
+                        return Propagation::Stop;
+                    }
+                    gdk::Key::ISO_Left_Tab => {
+                        if let Some(p) = st.focused_pane() {
+                            p.cycle(-1);
+                        }
+                        return Propagation::Stop;
+                    }
+                    gdk::Key::D | gdk::Key::d | gdk::Key::E | gdk::Key::e => {
+                        let o = if matches!(key, gdk::Key::D | gdk::Key::d) { Orientation::Horizontal } else { Orientation::Vertical };
+                        if let (Some(ws), Some(p)) = (st.selected(), st.focused_pane()) {
+                            st.split(&ws, &p, o);
+                        }
+                        return Propagation::Stop;
+                    }
+                    gdk::Key::B | gdk::Key::b => {
+                        st.sidebar.set_visible(!st.sidebar.is_visible());
+                        return Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            if ctrl && !shift && !alt && key == gdk::Key::Tab {
+                if let Some(p) = st.focused_pane() {
+                    p.cycle(1);
+                    return Propagation::Stop;
+                }
+            }
+            if ctrl && !shift && !alt && len > 0 {
+                let cur = st.list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
+                match key {
+                    gdk::Key::Page_Down => {
+                        st.select((cur + 1) % len);
+                        return Propagation::Stop;
+                    }
+                    gdk::Key::Page_Up => {
+                        st.select((cur + len - 1) % len);
+                        return Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            if alt && !ctrl && !shift {
+                if let Some(d) = key.to_unicode().and_then(|c| c.to_digit(10)) {
+                    if d >= 1 && (d as usize) <= len {
+                        st.select(d as usize - 1);
+                        return Propagation::Stop;
+                    }
+                }
+            }
+            Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
+
+    state.add_workspace();
+    if std::env::var("LMUX_DEMO").is_ok() {
+        state.add_workspace();
+        state.add_workspace();
+        let ws = state.selected().unwrap();
+        let first = ws.panes.borrow()[0].clone();
+        first.add_tab();
+        first.add_tab();
+        state.split(&ws, &first, Orientation::Horizontal);
+    }
+    window.present();
+}
+
+fn main() -> glib::ExitCode {
+    let app = Application::builder().application_id("dev.lmux.app").build();
+    app.connect_activate(build_ui);
+    app.run()
+}

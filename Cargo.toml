@@ -1,0 +1,17 @@
+[package]
+name = "lmux"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_10"] }
+portable-pty = "0.8"
+async-channel = "2"
+pangocairo = "0.20"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
