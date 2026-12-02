@@ -14,8 +14,10 @@ pub enum Icon {
     SplitDown,
     Minimize,
     Maximize,
+    #[allow(dead_code)]
     Branch,
     Terminal,
+    Folder,
     ChevronUp,
     ChevronDown,
     Settings,
@@ -56,6 +58,21 @@ fn draw(kind: Icon, cr: &cairo::Context) {
         }
         Icon::Maximize => {
             rounded_rect(cr, 4.0, 4.0, 8.0, 8.0, 1.6);
+            let _ = cr.stroke();
+        }
+        Icon::Folder => {
+            cr.move_to(2.0, 5.0);
+            cr.line_to(2.0, 12.0);
+            cr.curve_to(2.0, 12.6, 2.4, 13.0, 3.0, 13.0);
+            cr.line_to(13.0, 13.0);
+            cr.curve_to(13.6, 13.0, 14.0, 12.6, 14.0, 12.0);
+            cr.line_to(14.0, 6.2);
+            cr.curve_to(14.0, 5.6, 13.6, 5.2, 13.0, 5.2);
+            cr.line_to(8.0, 5.2);
+            cr.line_to(6.8, 3.6);
+            cr.line_to(3.0, 3.6);
+            cr.curve_to(2.4, 3.6, 2.0, 4.0, 2.0, 4.6);
+            cr.close_path();
             let _ = cr.stroke();
         }
         Icon::Terminal => {
