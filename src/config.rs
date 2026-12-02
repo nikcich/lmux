@@ -47,6 +47,19 @@ pub struct ThemeCfg {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct UiCfg {
+    pub font_family: String,
+    pub font_scale: u32,
+}
+
+impl Default for UiCfg {
+    fn default() -> Self {
+        Self { font_family: String::new(), font_scale: 100 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowCfg {
     pub restore_session: bool,
     pub confirm_close: bool,
@@ -79,6 +92,7 @@ impl Default for NotifyCfg {
 pub struct Config {
     pub terminal: TerminalCfg,
     pub theme: ThemeCfg,
+    pub ui: UiCfg,
     pub window: WindowCfg,
     pub notifications: NotifyCfg,
     pub keys: std::collections::BTreeMap<String, String>,
@@ -89,6 +103,7 @@ impl Default for Config {
         Self {
             terminal: TerminalCfg::default(),
             theme: ThemeCfg { name: "lmux-dark".into(), ..Default::default() },
+            ui: UiCfg::default(),
             window: WindowCfg::default(),
             notifications: NotifyCfg::default(),
             keys: Default::default(),
@@ -117,6 +132,11 @@ background = ""
 foreground = ""
 cursor = ""
 selection = ""
+
+[ui]
+# The font for the sidebar, tabs, menus and dialogs. Empty = Inter (falls back to your system font).
+font_family = ""
+font_scale = 100              # percent, 70-160
 
 [window]
 restore_session = true        # reopen your workspaces, tabs and splits
@@ -267,6 +287,41 @@ pub fn remap_css(css: &str, bg: Rgb, fg: Rgb) -> String {
     out
 }
 
+/// Applies the interface font settings to the stylesheet: swaps in the chosen family ahead of the default stack and
+/// scales every pixel font size.
+pub fn apply_ui_font(css: &str, family: &str, scale_pct: u32) -> String {
+    let mut out = css.to_string();
+    let family: String = family.chars().filter(|c| !matches!(c, '"' | '\'' | ';' | '{' | '}' | '\\')).collect();
+    let family = family.trim();
+    if !family.is_empty() {
+        out = out.replacen("font-family: 'Inter', 'Noto Sans', sans-serif;", &format!("font-family: \"{family}\", 'Inter', 'Noto Sans', sans-serif;"), 1);
+    }
+    let scale = scale_pct.clamp(70, 160);
+    if scale == 100 {
+        return out;
+    }
+    let factor = scale as f64 / 100.0;
+    let mut res = String::with_capacity(out.len() + 64);
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("font-size:") {
+        let after = &rest[i + "font-size:".len()..];
+        let trimmed = after.trim_start();
+        let ws = after.len() - trimmed.len();
+        let num_len = trimmed.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(0);
+        if num_len > 0 && trimmed[num_len..].starts_with("px") {
+            let n: f64 = trimmed[..num_len].parse().unwrap_or(13.0);
+            res.push_str(&rest[..i + "font-size:".len() + ws]);
+            res.push_str(&format!("{:.1}", n * factor));
+            rest = &trimmed[num_len..];
+        } else {
+            res.push_str(&rest[..i + "font-size:".len()]);
+            rest = after;
+        }
+    }
+    res.push_str(rest);
+    res
+}
+
 pub fn path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -393,6 +448,21 @@ mod tests {
     #[test]
     fn template_parses_to_defaults() {
         assert_eq!(parse(TEMPLATE).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn ui_font_swaps_the_family_and_scales_sizes() {
+        let css = "window { font-family: 'Inter', 'Noto Sans', sans-serif; font-size: 13px; } .a { font-size: 11px; } .b { font-family: monospace; font-size: 1em; }";
+        assert_eq!(apply_ui_font(css, "", 100), css);
+        let f = apply_ui_font(css, "Cantarell", 100);
+        assert!(f.contains("font-family: \"Cantarell\", 'Inter'"), "{f}");
+        assert!(f.contains("font-size: 13px"));
+        let s = apply_ui_font(css, "", 120);
+        assert!(s.contains("font-size: 15.6px") && s.contains("font-size: 13.2px"), "{s}");
+        assert!(s.contains("font-size: 1em"), "non-px sizes are left alone");
+        assert!(apply_ui_font(css, "", 5000).contains("font-size: 20.8px"), "scale is clamped to 160%");
+        let evil = apply_ui_font(css, "Evil\"; } * { x: y", 100);
+        assert!(!evil.contains("* {"), "{evil}");
     }
 
     #[test]

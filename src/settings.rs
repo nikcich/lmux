@@ -86,6 +86,18 @@ fn swatches(cfg: &Config) -> DrawingArea {
     area
 }
 
+fn all_families(win: &Window) -> Vec<String> {
+    let mut v: Vec<String> = win.pango_context().list_families().into_iter().map(|f| f.name().to_string()).collect();
+    v.sort_by_key(|s| s.to_lowercase());
+    v.dedup();
+    v
+}
+
+fn searchable(dd: &DropDown) {
+    dd.set_expression(Some(&gtk4::PropertyExpression::new(gtk4::StringObject::static_type(), None::<&gtk4::Expression>, "string")));
+    dd.set_enable_search(true);
+}
+
 fn monospace_families(win: &Window) -> Vec<String> {
     let mut v: Vec<String> = win.pango_context().list_families().into_iter().filter(|f| f.is_monospace()).map(|f| f.name().to_string()).collect();
     v.sort_by_key(|s| s.to_lowercase());
@@ -118,6 +130,14 @@ pub fn open(parent: &impl IsA<Window>) {
     let fam_refs: Vec<&str> = fams.iter().map(String::as_str).collect();
     let font_dd = DropDown::from_strings(&fam_refs);
     font_dd.set_width_request(220);
+    searchable(&font_dd);
+    let mut ui_fams = vec!["Automatic".to_string()];
+    ui_fams.extend(all_families(&win));
+    let ui_refs: Vec<&str> = ui_fams.iter().map(String::as_str).collect();
+    let ui_font_dd = DropDown::from_strings(&ui_refs);
+    ui_font_dd.set_width_request(220);
+    searchable(&ui_font_dd);
+    let ui_scale = SpinButton::with_range(70.0, 160.0, 5.0);
 
     let size = SpinButton::with_range(6.0, 32.0, 0.5);
     size.set_digits(1);
@@ -146,11 +166,12 @@ pub fn open(parent: &impl IsA<Window>) {
 
     let refresh = {
         let (busy, strip) = (busy.clone(), strip.clone());
-        let (theme_dd, font_dd, size, cursor_dd, blink_dd, scroll, bell_dd, copy_sw, shell_e, restore_sw, confirm_sw, desk_sw, ring_sw, bellmark_sw, sound_sw, sound_vol) = (
+        let (theme_dd, font_dd, size, cursor_dd, blink_dd, scroll, bell_dd, copy_sw, shell_e, restore_sw, confirm_sw, desk_sw, ring_sw, bellmark_sw, sound_sw, sound_vol, ui_font_dd, ui_scale) = (
             theme_dd.clone(), font_dd.clone(), size.clone(), cursor_dd.clone(), blink_dd.clone(), scroll.clone(), bell_dd.clone(), copy_sw.clone(),
-            shell_e.clone(), restore_sw.clone(), confirm_sw.clone(), desk_sw.clone(), ring_sw.clone(), bellmark_sw.clone(), sound_sw.clone(), sound_vol.clone(),
+            shell_e.clone(), restore_sw.clone(), confirm_sw.clone(), desk_sw.clone(), ring_sw.clone(), bellmark_sw.clone(), sound_sw.clone(), sound_vol.clone(), ui_font_dd.clone(), ui_scale.clone(),
         );
         let fams = fams.clone();
+        let ui_fams = ui_fams.clone();
         let theme_box = theme_box.clone();
         move |c: &Config| {
             busy.set(true);
@@ -158,6 +179,9 @@ pub fn open(parent: &impl IsA<Window>) {
             let fi = fams.iter().position(|f| f.eq_ignore_ascii_case(&c.terminal.font_family)).unwrap_or(0);
             font_dd.set_selected(fi as u32);
             size.set_value(c.terminal.font_size);
+            let ui_i = ui_fams.iter().position(|f| f.eq_ignore_ascii_case(&c.ui.font_family)).unwrap_or(0);
+            ui_font_dd.set_selected(ui_i as u32);
+            ui_scale.set_value(c.ui.font_scale as f64);
             cursor_dd.set_selected(index_of(&["auto", "block", "bar", "underline"], &c.terminal.cursor_style));
             blink_dd.set_selected(index_of(&["auto", "on", "off"], &c.terminal.cursor_blink));
             scroll.set_value(c.terminal.scrollback_lines as f64);
@@ -202,6 +226,17 @@ pub fn open(parent: &impl IsA<Window>) {
             }
         }));
     }
+    {
+        let fams_rc = Rc::new(ui_fams.clone());
+        ui_font_dd.connect_selected_notify(guarded!(busy, {
+            let f = fams_rc.clone();
+            move |d: &DropDown| {
+                let i = d.selected() as usize;
+                config::set_str("ui", "font_family", if i == 0 { "" } else { &f[i] });
+            }
+        }));
+    }
+    ui_scale.connect_value_changed(guarded!(busy, |s: &SpinButton| config::set_int("ui", "font_scale", s.value() as i64)));
     size.connect_value_changed(guarded!(busy, |s: &SpinButton| config::set_f64("terminal", "font_size", s.value())));
     cursor_dd.connect_selected_notify(guarded!(busy, |d: &DropDown| config::set_str("terminal", "cursor_style", ["auto", "block", "bar", "underline"][d.selected() as usize])));
     blink_dd.connect_selected_notify(guarded!(busy, |d: &DropDown| config::set_str("terminal", "cursor_blink", ["auto", "on", "off"][d.selected() as usize])));
@@ -232,8 +267,10 @@ pub fn open(parent: &impl IsA<Window>) {
 
     content.append(&group("Appearance", vec![
         row("Theme", "Colors for the terminal and the whole window.", &theme_box),
-        row("Font", "Monospace fonts installed on this system.", &font_dd),
-        row("Font size", "In points. Ctrl+= and Ctrl+- zoom temporarily.", &size),
+        row("Interface font", "Used for the sidebar, tabs, menus and dialogs. Type to search.", &ui_font_dd),
+        row("Interface text size", "Percent. Scales the sidebar, tabs, menus and dialogs.", &ui_scale),
+        row("Terminal font", "Monospace fonts installed on this system. Type to search.", &font_dd),
+        row("Terminal font size", "In points. Ctrl+= and Ctrl+- zoom temporarily.", &size),
     ]));
     content.append(&group("Terminal", vec![
         row("Cursor shape", "", &cursor_dd),

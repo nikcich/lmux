@@ -51,7 +51,8 @@ Every shortcut can be changed or turned off under `[keys]` in the config file (s
 ## Configuration
 
 Open **Settings** (`Ctrl+,` or the gear in the top bar) or edit `~/.config/lmux/config.toml`. Both change the same
-file and apply live: font, font size, one of eight themes (that also retint the window), cursor shape and blinking,
+file and apply live: terminal font and size, the interface font and text size (sidebar, tabs, menus, dialogs), one of eight
+themes (that also retint the window), cursor shape and blinking,
 scrollback, copy-on-select, bell, shell, and the options below. Hand edits keep your comments, and a file with a typo
 is ignored (Settings shows why) until you fix it.
 

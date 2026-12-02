@@ -1346,7 +1346,8 @@ fn build_ui(app: &Application) {
     {
         let apply = move |cfg: &config::Config| {
             let th = config::resolve_theme(cfg);
-            provider.load_from_data(&config::remap_css(CSS, th.bg, th.fg));
+            let css = config::apply_ui_font(&config::remap_css(CSS, th.bg, th.fg), &cfg.ui.font_family, cfg.ui.font_scale);
+            provider.load_from_data(&css);
             terminal::apply_config(cfg);
             keymap::rebuild(&cfg.keys);
         };
