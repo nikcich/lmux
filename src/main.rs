@@ -6,6 +6,7 @@ mod keys;
 mod notes;
 mod pane;
 mod session;
+mod sound;
 mod settings;
 mod term;
 mod terminal;
@@ -975,6 +976,9 @@ impl App {
         let id = self.notes.borrow_mut().add(tab_id, &ws.id, title, body, seen);
         let Some(id) = id else { return };
         if !seen && desktop {
+            if config::current().notifications.sound {
+                sound::play();
+            }
             self.desktop_notify(id);
         }
         self.refresh_notifications();

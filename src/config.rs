@@ -63,12 +63,13 @@ impl Default for WindowCfg {
 pub struct NotifyCfg {
     pub desktop: bool,
     pub ring: bool,
+    pub sound: bool,
     pub bell_marks_unread: bool,
 }
 
 impl Default for NotifyCfg {
     fn default() -> Self {
-        Self { desktop: true, ring: true, bell_marks_unread: true }
+        Self { desktop: true, ring: true, sound: true, bell_marks_unread: true }
     }
 }
 
@@ -123,6 +124,7 @@ confirm_close = true          # ask before closing busy workspaces or the last t
 [notifications]
 desktop = true                # desktop notifications for terminal/agent alerts
 ring = true                   # highlight panes that need attention
+sound = true                  # play a sound when a notification arrives unseen
 bell_marks_unread = true      # a terminal bell in an unfocused pane counts as unread
 
 [keys]

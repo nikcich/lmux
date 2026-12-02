@@ -134,13 +134,14 @@ pub fn open(parent: &impl IsA<Window>) {
     let desk_sw = Switch::new();
     let ring_sw = Switch::new();
     let bellmark_sw = Switch::new();
+    let sound_sw = Switch::new();
     let _ = Scale::NONE;
 
     let refresh = {
         let (busy, strip) = (busy.clone(), strip.clone());
-        let (theme_dd, font_dd, size, cursor_dd, blink_dd, scroll, bell_dd, copy_sw, shell_e, restore_sw, confirm_sw, desk_sw, ring_sw, bellmark_sw) = (
+        let (theme_dd, font_dd, size, cursor_dd, blink_dd, scroll, bell_dd, copy_sw, shell_e, restore_sw, confirm_sw, desk_sw, ring_sw, bellmark_sw, sound_sw) = (
             theme_dd.clone(), font_dd.clone(), size.clone(), cursor_dd.clone(), blink_dd.clone(), scroll.clone(), bell_dd.clone(), copy_sw.clone(),
-            shell_e.clone(), restore_sw.clone(), confirm_sw.clone(), desk_sw.clone(), ring_sw.clone(), bellmark_sw.clone(),
+            shell_e.clone(), restore_sw.clone(), confirm_sw.clone(), desk_sw.clone(), ring_sw.clone(), bellmark_sw.clone(), sound_sw.clone(),
         );
         let fams = fams.clone();
         let theme_box = theme_box.clone();
@@ -163,6 +164,7 @@ pub fn open(parent: &impl IsA<Window>) {
             desk_sw.set_active(c.notifications.desktop);
             ring_sw.set_active(c.notifications.ring);
             bellmark_sw.set_active(c.notifications.bell_marks_unread);
+            sound_sw.set_active(c.notifications.sound);
             let old = strip.replace(swatches(c));
             theme_box.remove(&old);
             theme_box.append(&*strip.borrow());
@@ -203,6 +205,7 @@ pub fn open(parent: &impl IsA<Window>) {
     confirm_sw.connect_active_notify(guarded!(busy, |s: &Switch| config::set_bool("window", "confirm_close", s.is_active())));
     desk_sw.connect_active_notify(guarded!(busy, |s: &Switch| config::set_bool("notifications", "desktop", s.is_active())));
     ring_sw.connect_active_notify(guarded!(busy, |s: &Switch| config::set_bool("notifications", "ring", s.is_active())));
+    sound_sw.connect_active_notify(guarded!(busy, |s: &Switch| config::set_bool("notifications", "sound", s.is_active())));
     bellmark_sw.connect_active_notify(guarded!(busy, |s: &Switch| config::set_bool("notifications", "bell_marks_unread", s.is_active())));
 
     let content = GBox::new(Orientation::Vertical, 22);
@@ -237,6 +240,7 @@ pub fn open(parent: &impl IsA<Window>) {
     ]));
     content.append(&group("Notifications", vec![
         row("Desktop notifications", "Show a system notification for terminal and agent alerts.", &desk_sw),
+        row("Notification sound", "Play a short sound when something needs you and you are not looking.", &sound_sw),
         row("Highlight panes", "Draw a ring around panes that need your attention.", &ring_sw),
         row("Bell counts as unread", "A bell in a pane you are not looking at marks it unread.", &bellmark_sw),
     ]));
