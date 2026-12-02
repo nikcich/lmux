@@ -600,24 +600,11 @@ impl TermHandle {
     }
 
     pub fn cwd(&self) -> Option<String> {
-        let pid = self.pid?;
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned())
+        crate::procinfo::cwd(self.pid?)
     }
 
     pub fn running_command(&self) -> Option<String> {
-        let pid = self.pid?;
-        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten() {
-            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
-            for child in children.split_whitespace() {
-                if let Ok(comm) = std::fs::read_to_string(format!("/proc/{child}/comm")) {
-                    let comm = comm.trim();
-                    if !comm.is_empty() {
-                        return Some(comm.to_string());
-                    }
-                }
-            }
-        }
-        None
+        crate::procinfo::child_command(self.pid?)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -645,6 +632,12 @@ impl TermHandle {
         s.send(b"\x0c");
         drop(s);
         self.area.queue_draw();
+    }
+
+    pub fn link_at_point(&self, x: f64, y: f64) -> bool {
+        let s = self.state.borrow();
+        let (col, row) = s.cell_at(x, y);
+        s.link_at(col, row).is_some()
     }
 
     pub fn mouse_tracking(&self) -> bool {

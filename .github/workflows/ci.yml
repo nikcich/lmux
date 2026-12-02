@@ -15,7 +15,12 @@ concurrency:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-24.04
+    name: build-and-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -28,3 +33,9 @@ jobs:
 
       - name: Test
         run: cargo test --release
+
+      - name: Package macOS app (smoke test)
+        if: runner.os == 'macOS'
+        run: |
+          brew install dylibbundler
+          ./packaging/package-macos.sh 0.0.0-ci

@@ -223,6 +223,7 @@ mod tests {
 
     #[test]
     fn a_live_owner_blocks_a_second_bind_but_a_stale_socket_is_replaced() {
+        let _guard = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_sock("own");
         let first = bind(&path).unwrap();
         serve(first, |_| {});

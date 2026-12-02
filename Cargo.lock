@@ -527,6 +527,7 @@ dependencies = [
  "async-channel",
  "cc",
  "gtk4",
+ "libc",
  "pangocairo",
  "portable-pty",
  "serde",

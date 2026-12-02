@@ -1,8 +1,15 @@
+/// Tests that spawn child processes take this while spawning, and tests that create-then-drop sockets take it too:
+/// on macOS a socket's close-on-exec flag is set a moment after creation, so a concurrently spawned child could
+/// inherit the fd and keep a "dropped" listener alive.
+#[cfg(test)]
+pub(crate) static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 mod config;
 mod icons;
 mod ipc;
 mod keymap;
 mod keys;
+mod procinfo;
 mod notes;
 mod pane;
 mod session;
@@ -19,7 +26,7 @@ use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
     gdk, gio, Application, Entry, GestureClick, ApplicationWindow, Box as GBox, EventControllerKey, HeaderBar,
-    Image, Label, ListBox, ListBoxRow, Orientation, Paned, PropagationPhase, ScrolledWindow, Stack,
+    Label, ListBox, ListBoxRow, Orientation, Paned, PropagationPhase, ScrolledWindow, Stack,
     Widget,
 };
 
@@ -40,42 +47,42 @@ const PALETTE: [(&str, &str); 8] = [
 
 const CSS: &str = "
 * { outline: none; }
-window, .background { background: #262622; font-family: 'Inter', 'Noto Sans', sans-serif; font-size: 13px; }
+window, .background { background: #1e1e20; font-family: 'Inter', 'Noto Sans', sans-serif; font-size: 13px; }
 
-headerbar { background: #1b1b19; background-image: none; border: none; border-bottom: 1px solid #141412; box-shadow: none; min-height: 44px; padding: 0 12px; color: #8d8d83; }
+headerbar { background: #161618; background-image: none; border: none; border-bottom: 1px solid #101012; box-shadow: none; min-height: 44px; padding: 0 12px; color: #8d8d83; }
 headerbar button { color: #8d8d83; background: transparent; box-shadow: none; border: none; min-height: 28px; min-width: 28px; padding: 0; margin: 0 2px; border-radius: 8px; transition: background-color 120ms ease-out, color 120ms ease-out; }
-headerbar button:hover { background: #2b2b28; color: #f0f0e8; }
-headerbar button:active { background: #33332f; }
+headerbar button:hover { background: #222224; color: #f0f0f0; }
+headerbar button:active { background: #29292b; }
 headerbar button.winclose:hover { background: #e5484d; color: #ffffff; }
-.headtitle { color: #ececE4; font-weight: 600; font-size: 13px; }
+.headtitle { color: #ececec; font-weight: 600; font-size: 13px; }
 .headsub { color: #6f6f66; font-size: 12px; }
 .headicon { color: #6f6f66; }
 
-.sidebar { background: #1b1b19; min-width: 236px; border-right: 1px solid #141412; }
+.sidebar { background: #161618; min-width: 236px; border-right: 1px solid #101012; }
 .sidebar list, .sidebar scrolledwindow { background: transparent; }
 .sidebar list { padding: 2px 0 8px 0; }
 .sidehead { padding: 12px 18px 6px 18px; }
 .sidetitle { font-size: 11px; font-weight: 600; letter-spacing: 0.6px; color: #6f6f66; }
-.sidecount { font-size: 11px; font-weight: 600; color: #5f5f57; background: #242421; border-radius: 8px; padding: 1px 7px; }
+.sidecount { font-size: 11px; font-weight: 600; color: #4c4c4e; background: #1d1d1f; border-radius: 8px; padding: 1px 7px; }
 .sidebar row { padding: 0; margin: 1px 8px; border-radius: 8px; background: transparent; transition: background-color 120ms ease-out; }
-.sidebar row:hover { background: #242421; }
-.sidebar row:selected { background: rgba(10, 132, 255, 0.30); }
+.sidebar row:hover { background: #1d1d1f; }
+.sidebar row:selected { background: #0a84ff; }
 .ws { padding: 9px 10px 9px 14px; }
 .ribbon { background: transparent; border-radius: 1px; min-width: 2px; }
-row:selected .ws .wstitle { font-weight: 600; font-size: 13px; color: #ececE4; }
+row:selected .ws .wstitle { font-weight: 600; font-size: 13px; color: #ececec; }
 .ws .wsmeta { font-size: 11.5px; color: #858579; }
 .ws .wsbranch { color: #858579; }
 row:selected .ws .wstitle { color: #ffffff; }
 row:selected .ws .wsmeta, row:selected .ws .wsbranch { color: rgba(255, 255, 255, 0.7); }
-.wshint { font-size: 11px; font-weight: 500; color: #5f5f57; transition: opacity 120ms ease-out; }
+.wshint { font-size: 11px; font-weight: 500; color: #4c4c4e; transition: opacity 120ms ease-out; }
 row:selected .wshint { color: rgba(255, 255, 255, 0.6); }
 .wsclose { min-height: 22px; min-width: 22px; padding: 0; margin: 0; border-radius: 7px; background: transparent; border: none; box-shadow: none; color: #8d8d83; opacity: 0; transition: opacity 120ms ease-out, background-color 120ms ease-out; }
 row:hover .wsclose { opacity: 0.8; }
 row:hover .wshint { opacity: 0; }
 row:selected .wsclose { color: #ffffff; }
 .wsclose:hover { opacity: 1; background: rgba(255, 255, 255, 0.16); }
-.newws { margin: 4px 8px 10px 8px; padding: 8px 12px; border-radius: 10px; background: transparent; color: #8d8d83; border: 1px dashed #34342f; box-shadow: none; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
-.newws:hover { background: #242421; color: #ececE4; border-color: #4a4a44; }
+.newws { margin: 4px 8px 10px 8px; padding: 8px 12px; border-radius: 10px; background: transparent; color: #8d8d83; border: 1px dashed #2a2a2c; box-shadow: none; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
+.newws:hover { background: #1d1d1f; color: #ececec; border-color: #3b3b3d; }
 
 .ribbon.c0 { background: #4aa3ff; }
 .tabmenu button.swatch.c0, .tabmenu button.swatch.c0:hover { background: #4aa3ff; }
@@ -97,28 +104,28 @@ row:selected .wsclose { color: #ffffff; }
 .menulabel { font-size: 11px; font-weight: 600; letter-spacing: 0.4px; color: #7a7a70; padding: 8px 12px 4px 12px; }
 .swatches { padding: 2px 12px 8px 12px; }
 .tabmenu button.swatch { min-width: 18px; min-height: 18px; padding: 0; margin: 0; border-radius: 9px; border: none; box-shadow: none; background-image: none; transition: box-shadow 100ms ease-out; }
-.tabmenu button.swatch:hover { box-shadow: 0 0 0 2px #3a3a36; }
-.tabmenu button.swatch.sel { box-shadow: 0 0 0 2px #2a2a27, 0 0 0 3.5px #ececE4; }
-.tabmenu button.swatch.cnone, .tabmenu button.swatch.cnone:hover { background: transparent; border: 1.5px dashed #5a5a52; }
+.tabmenu button.swatch:hover { box-shadow: 0 0 0 2px #2e2e30; }
+.tabmenu button.swatch.sel { box-shadow: 0 0 0 2px #222224, 0 0 0 3.5px #ececec; }
+.tabmenu button.swatch.cnone, .tabmenu button.swatch.cnone:hover { background: transparent; border: 1.5px dashed #48484a; }
 
-.settings { background: #262622; }
+.settings { background: #1e1e20; }
 .stitle { font-size: 12px; font-weight: 600; letter-spacing: 0.3px; color: #8d8d83; padding: 0 4px 8px 4px; }
-.sgroup { background: #1f1f1d; border: 1px solid #181816; border-radius: 12px; }
+.sgroup { background: #19191b; border: 1px solid #131315; border-radius: 12px; }
 .srow { padding: 14px 16px; }
-.srow-title { font-weight: 500; font-size: 13px; color: #ececE4; }
+.srow-title { font-weight: 500; font-size: 13px; color: #ececec; }
 .srow-desc { font-size: 12px; color: #858579; }
-.ssep { background: #181816; min-height: 1px; }
+.ssep { background: #131315; min-height: 1px; }
 .sbanner { background: rgba(229, 72, 77, 0.16); color: #ff9b9e; border-radius: 10px; padding: 10px 12px; }
-.sbutton { padding: 7px 14px; border-radius: 8px; background: #2b2b28; border: none; box-shadow: none; color: #dcdcd2; }
-.sbutton:hover { background: #33332f; }
-.settings dropdown > button, .settings spinbutton, .settings entry { min-height: 32px; border-radius: 8px; background: #2b2b28; border: none; box-shadow: none; color: #ececE4; }
+.sbutton { padding: 7px 14px; border-radius: 8px; background: #222224; border: none; box-shadow: none; color: #dcdcd2; }
+.sbutton:hover { background: #29292b; }
+.settings dropdown > button, .settings spinbutton, .settings entry { min-height: 32px; border-radius: 8px; background: #222224; border: none; box-shadow: none; color: #ececec; }
 .swatchstrip { border-radius: 8px; }
 
 .sidebar row.drop-before { box-shadow: inset 0 3px 0 #0a84ff; }
 .sidebar row.drop-after { box-shadow: inset 0 -3px 0 #0a84ff; }
 .zoombadge { font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #0a84ff; background: rgba(10, 132, 255, 0.14); border-radius: 6px; padding: 2px 7px; margin: 0 6px; }
 .pane.zoomed .panebar { box-shadow: inset 0 -2px 0 rgba(10, 132, 255, 0.55); }
-.kbd { font-family: monospace; font-size: 12px; color: #c8c8be; background: #2b2b28; border-radius: 6px; padding: 3px 9px; }
+.kbd { font-family: monospace; font-size: 12px; color: #c8c8be; background: #222224; border-radius: 6px; padding: 3px 9px; }
 .wsnote { font-size: 12px; font-weight: 500; color: #c8c8be; }
 row:selected .ws .wsnote { color: rgba(255, 255, 255, 0.9); }
 .wsbadge { background: #0a84ff; color: #ffffff; border-radius: 9px; min-width: 18px; padding: 1px 6px; font-size: 11px; font-weight: 700; }
@@ -126,7 +133,7 @@ row:hover .wsbadge { opacity: 0; }
 .tabdot { min-width: 8px; min-height: 8px; border-radius: 4px; background: #0a84ff; margin-left: 2px; }
 .bellbadge { background: #0a84ff; color: #ffffff; border-radius: 8px; min-width: 14px; padding: 0 4px; font-size: 10px; font-weight: 700; margin: 1px 1px 0 0; }
 .notifs .notifhead { padding: 8px 6px 6px 12px; }
-.notiftitle { font-weight: 600; font-size: 13px; color: #ececE4; }
+.notiftitle { font-weight: 600; font-size: 13px; color: #ececec; }
 .notifs button.notifitem { padding: 9px 12px; border-radius: 8px; }
 .notifitem .nt { font-weight: 600; color: #a8a89e; }
 .notifitem .nt-unread { font-weight: 600; color: #ffffff; }
@@ -134,37 +141,73 @@ row:hover .wsbadge { opacity: 0; }
 .notifitem .nm { color: #6f6f66; font-size: 11px; }
 .tabmenu button.notifitem:hover .nb, .tabmenu button.notifitem:hover .nm { color: rgba(255, 255, 255, 0.82); }
 .notifempty { color: #858579; padding: 18px 16px; }
-.panebar { background: #1b1b19; min-height: 40px; padding: 0 8px 0 6px; border-bottom: none; }
+.panebar { background: #161618; min-height: 40px; padding: 0 8px 0 6px; border-bottom: none; }
 .panetab { padding: 0 8px 0 12px; margin: 6px 2px 0 2px; background: transparent; color: #8d8d83; border-radius: 9px 9px 0 0; min-height: 34px; font-size: 13px; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out; }
-.panetab:hover { background: #232321; color: #c8c8be; }
-.panetab.active { background: #262622; color: #ececE4; }
-.pane.focused .panetab.active { box-shadow: inset 0 2px 0 #0a84ff; }
+.panetab:hover { background: #1c1c1e; color: #c8c8be; }
+.panetab.active { background: #1e1e20; color: #ececec; }
 .panetab.drop-before { box-shadow: inset 3px 0 0 #0a84ff; }
 .panetab.drop-after { box-shadow: inset -3px 0 0 #0a84ff; }
 .tabclose { min-height: 20px; min-width: 20px; padding: 0; margin: 0 0 0 2px; border-radius: 6px; background: transparent; border: none; box-shadow: none; color: #8d8d83; opacity: 0; transition: opacity 120ms ease-out, background-color 120ms ease-out; }
 .panetab:hover .tabclose, .panetab.active .tabclose { opacity: 0.7; }
-.panetab .tabclose:hover { opacity: 1; background: #34342f; color: #ffffff; }
+.panetab .tabclose:hover { opacity: 1; background: #2a2a2c; color: #ffffff; }
 .barbtn { min-height: 28px; min-width: 28px; padding: 0; margin: 6px 1px; color: #8d8d83; border-radius: 8px; background: transparent; border: none; box-shadow: none; transition: background-color 120ms ease-out, color 120ms ease-out; }
-.barbtn:hover { background: #2b2b28; color: #f0f0e8; }
-.barbtn:active { background: #33332f; }
+.barbtn:hover { background: #222224; color: #f0f0f0; }
+.barbtn:active { background: #29292b; }
 
-paned > separator { background-color: #1b1b19; background-image: none; min-width: 6px; min-height: 6px; border: none; box-shadow: none; }
-paned > separator.wide { background-color: #1b1b19; background-image: none; box-shadow: none; }
+paned > separator { background-color: #161618; background-image: none; min-width: 6px; min-height: 6px; border: none; box-shadow: none; }
+paned > separator.wide { background-color: #161618; background-image: none; box-shadow: none; }
 
 popover.background { background: transparent; box-shadow: none; border: none; padding: 0; margin: 0; }
-popover.background > contents { background: #2a2a27; border: 1px solid #3a3a36; border-radius: 12px; box-shadow: none; padding: 6px; margin: 0; }
+popover.background > contents { background: #222224; border: 1px solid #2e2e30; border-radius: 12px; box-shadow: none; padding: 6px; margin: 0; }
 popover.background > arrow { background: transparent; border: none; min-width: 0; min-height: 0; }
 .tabmenu button { padding: 7px 12px; border-radius: 6px; min-height: 0; color: #dcdcd2; font-size: 13px; font-weight: 500; transition: none; }
 .tabmenu button:hover { background: rgba(10, 132, 255, 0.45); color: #ffffff; }
-.tabmenu button:disabled { color: #6a6a62; background: transparent; }
-.searchbar { background: #2a2a27; border: 1px solid #3a3a36; border-radius: 12px; padding: 5px 6px 5px 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
-.searchbar entry { min-height: 28px; padding: 0 10px; border-radius: 8px; background: #1f1f1d; border: none; box-shadow: none; color: #ececE4; }
+.tabmenu button:disabled { color: #6a6a6a; background: transparent; }
+.searchbar { background: #222224; border: 1px solid #2e2e30; border-radius: 12px; padding: 5px 6px 5px 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); }
+.searchbar entry { min-height: 28px; padding: 0 10px; border-radius: 8px; background: #19191b; border: none; box-shadow: none; color: #ececec; }
 .searchcount { font-size: 12px; color: #858579; padding: 0 6px; }
 .menuhint { font-size: 11px; font-weight: 500; color: #7a7a70; }
 .tabmenu button:hover .menuhint { color: rgba(255, 255, 255, 0.72); }
-.tabmenu button:disabled .menuhint { color: #55554e; }
-.tabmenu separator { background: #3a3a36; min-height: 1px; margin: 6px 8px; }
+.tabmenu button:disabled .menuhint { color: #444446; }
+.tabmenu separator { background: #2e2e30; min-height: 1px; margin: 6px 8px; }
 .tabmenu entry { margin: 4px; min-height: 32px; padding: 0 10px; border-radius: 8px; }
+
+.tl { min-width: 12px; min-height: 12px; padding: 0; margin: 0 4px 0 0; border-radius: 6px; border: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18); background-image: none; }
+headerbar button.tl { min-width: 12px; min-height: 12px; margin: 0 4px 0 0; border-radius: 6px; }
+headerbar button.tl-close, headerbar button.tl-close:hover { background: #ff5f57; }
+headerbar button.tl-min, headerbar button.tl-min:hover { background: #febc2e; }
+headerbar button.tl-max, headerbar button.tl-max:hover { background: #28c840; }
+headerbar button.tl:active { filter: brightness(0.8); }
+
+/* cmux-style geometry (measured) */
+headerbar { border-bottom: none; min-height: 40px; padding: 0 10px; }
+.sidebar { border-right: none; }
+.sidebar list { padding: 4px 0 8px 0; }
+.sidebar row { margin: 2px 5px; border-radius: 8px; }
+.sidebar row:selected { background: #3d8bf0; }
+.ws { padding: 8px 10px 8px 12px; }
+.ws .wstitle, row:selected .ws .wstitle { font-size: 14px; font-weight: 600; }
+.ws .wsbranchline { font-family: monospace; font-size: 11px; color: #8e8e92; }
+row:selected .ws .wsbranchline { color: rgba(255, 255, 255, 0.85); }
+.ws .wsmeta { font-size: 11px; color: #8e8e92; }
+row:selected .ws .wsmeta { color: rgba(255, 255, 255, 0.85); }
+.wshint { font-size: 11px; font-weight: 400; }
+row:selected .ribbon { opacity: 0; }
+.ribbon { border-radius: 2px; min-width: 3px; }
+.newws { margin: 4px 5px 8px 5px; padding: 7px 12px; border-radius: 8px; border: none; }
+.panebar { min-height: 30px; padding: 0 6px 0 0; background: #161618; border-bottom: none; }
+.panetab { margin: 0; min-height: 30px; padding: 0 8px 0 10px; border-radius: 0; font-weight: 400; font-size: 12px; background: transparent; color: #8e8e92; box-shadow: inset -1px 0 0 transparent; }
+.panetab:hover { background: #1b1b1d; color: #d0d0d2; }
+.panetab.active { background: #1e1e20; color: #ffffff; box-shadow: inset -1px 0 0 #101012; }
+.panetab.drop-before { box-shadow: inset 3px 0 0 #3d8bf0; }
+.panetab.drop-after { box-shadow: inset -3px 0 0 #3d8bf0; }
+.barbtn { min-height: 24px; min-width: 24px; margin: 3px 1px; border-radius: 6px; }
+headerbar button { border-radius: 6px; }
+.tabclose { min-height: 16px; min-width: 16px; border-radius: 4px; }
+popover.background > contents { border-radius: 10px; }
+.tabmenu button { border-radius: 6px; }
+.searchbar { border-radius: 10px; }
+.sgroup { border-radius: 10px; }
 ";
 
 thread_local! {
@@ -185,7 +228,7 @@ struct Ws {
     row: ListBoxRow,
     title: Label,
     meta: Label,
-    branch_icon: Widget,
+    path: Label,
     hint: Label,
     badge: Label,
     note_line: Label,
@@ -298,17 +341,18 @@ impl App {
         title.set_xalign(0.0);
         title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        let branch_icon = icon_widget(Icon::Branch, 12);
-        branch_icon.add_css_class("wsbranch");
-        branch_icon.set_visible(false);
         let meta = Label::new(None);
         meta.add_css_class("wsmeta");
         meta.set_xalign(0.0);
         meta.set_hexpand(true);
         meta.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-        let meta_row = GBox::new(Orientation::Horizontal, 5);
-        meta_row.append(&branch_icon);
-        meta_row.append(&meta);
+        meta.add_css_class("wsbranchline");
+        meta.set_visible(false);
+        let path = Label::new(None);
+        path.add_css_class("wsmeta");
+        path.set_xalign(0.0);
+        path.set_hexpand(true);
+        path.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
 
         let text = GBox::new(Orientation::Vertical, 1);
         text.set_hexpand(true);
@@ -321,7 +365,8 @@ impl App {
         note_line.set_visible(false);
         text.append(&title);
         text.append(&note_line);
-        text.append(&meta_row);
+        text.append(&meta);
+        text.append(&path);
 
         let hint = Label::new(None);
         hint.add_css_class("wshint");
@@ -344,9 +389,9 @@ impl App {
         trailing.set_child(Some(&hint));
         trailing.add_overlay(&badge);
         trailing.add_overlay(&close);
-        trailing.set_valign(gtk4::Align::Center);
+        trailing.set_valign(gtk4::Align::Start);
 
-        let card = GBox::new(Orientation::Horizontal, 9);
+        let card = GBox::new(Orientation::Horizontal, 6);
         card.add_css_class("ws");
         card.append(&text);
         card.append(&trailing);
@@ -355,9 +400,9 @@ impl App {
         ribbon.add_css_class("ribbon");
         ribbon.set_halign(gtk4::Align::Start);
         ribbon.set_valign(gtk4::Align::Fill);
-        ribbon.set_margin_start(4);
-        ribbon.set_margin_top(6);
-        ribbon.set_margin_bottom(6);
+        ribbon.set_margin_start(0);
+        ribbon.set_margin_top(10);
+        ribbon.set_margin_bottom(10);
         ribbon.set_size_request(2, -1);
         ribbon.set_can_target(false);
         let overlay = gtk4::Overlay::new();
@@ -374,7 +419,7 @@ impl App {
             row: row.clone(),
             title,
             meta,
-            branch_icon: branch_icon.upcast(),
+            path,
             hint,
             badge,
             note_line,
@@ -392,6 +437,21 @@ impl App {
             g.set_button(3);
             let (app, wk) = (self.clone(), Rc::downgrade(&ws));
             g.connect_pressed(move |g, _, x, y| {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                if let Some(ws) = wk.upgrade() {
+                    app.show_ws_menu(&ws, x, y);
+                }
+            });
+            row.add_controller(g);
+        }
+        if cfg!(target_os = "macos") {
+            let g = GestureClick::new();
+            g.set_button(1);
+            let (app, wk) = (self.clone(), Rc::downgrade(&ws));
+            g.connect_pressed(move |g, _, x, y| {
+                if !g.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                    return;
+                }
                 g.set_state(gtk4::EventSequenceState::Claimed);
                 if let Some(ws) = wk.upgrade() {
                     app.show_ws_menu(&ws, x, y);
@@ -1308,7 +1368,7 @@ impl App {
             let app = self.clone();
             glib::spawn_future_local(async move {
                 let info = gio::spawn_blocking(move || {
-                    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.to_string_lossy().into_owned();
+                    let cwd = crate::procinfo::cwd(pid)?;
                     let branch = git_info(&cwd);
                     Some((cwd, branch))
                 })
@@ -1317,12 +1377,9 @@ impl App {
                 .flatten();
                 if let Some((cwd, branch)) = info {
                     let path = nice_path(&cwd);
-                    let meta = match &branch {
-                        Some(b) => format!("{b} · {path}"),
-                        None => path.clone(),
-                    };
-                    ws.meta.set_text(&meta);
-                    ws.branch_icon.set_visible(branch.is_some());
+                    ws.meta.set_text(branch.as_deref().unwrap_or(""));
+                    ws.meta.set_visible(branch.is_some());
+                    ws.path.set_text(&path);
                     if is_sel {
                         app.head_title.set_text(&ws.title.text());
                         app.head_sub.set_text(&path);
@@ -1372,6 +1429,31 @@ fn build_ui(app: &Application) {
     let toggle = icon_button(Icon::Sidebar, 18, Some("Toggle sidebar (Ctrl+Shift+B)"));
     let bell = icon_button(Icon::Bell, 18, Some("Notifications"));
     let plus = icon_button(Icon::Plus, 18, Some("New workspace (Ctrl+Shift+N)"));
+    if cfg!(target_os = "macos") {
+        for (cls, tip) in [("tl-close", "Close"), ("tl-min", "Minimize"), ("tl-max", "Maximize")] {
+            let b = gtk4::Button::new();
+            b.add_css_class("tl");
+            b.add_css_class(cls);
+            b.set_tooltip_text(Some(tip));
+            b.set_valign(gtk4::Align::Center);
+            b.set_focusable(false);
+            header.pack_start(&b);
+            match cls {
+                "tl-close" => {
+                    let w = window.clone();
+                    b.connect_clicked(move |_| w.close());
+                }
+                "tl-min" => {
+                    let w = window.clone();
+                    b.connect_clicked(move |_| w.minimize());
+                }
+                _ => {
+                    let w = window.clone();
+                    b.connect_clicked(move |_| if w.is_maximized() { w.unmaximize() } else { w.maximize() });
+                }
+            }
+        }
+    }
     header.pack_start(&toggle);
     let bell_badge = Label::new(None);
     bell_badge.add_css_class("bellbadge");
@@ -1389,7 +1471,7 @@ fn build_ui(app: &Application) {
     let head_sub = Label::new(None);
     head_sub.add_css_class("headsub");
     let tbox = GBox::new(Orientation::Horizontal, 8);
-    let folder = Image::from_icon_name("folder-symbolic");
+    let folder = icon_widget(Icon::Folder, 16);
     folder.add_css_class("headicon");
     tbox.append(&folder);
     tbox.append(&head_title);
@@ -1400,9 +1482,11 @@ fn build_ui(app: &Application) {
     let win_max = icon_button(Icon::Maximize, 16, Some("Maximize"));
     let win_min = icon_button(Icon::Minimize, 16, Some("Minimize"));
     let settings_btn = icon_button(Icon::Settings, 18, Some("Settings (Ctrl+,)"));
-    header.pack_end(&win_close);
-    header.pack_end(&win_max);
-    header.pack_end(&win_min);
+    if !cfg!(target_os = "macos") {
+        header.pack_end(&win_close);
+        header.pack_end(&win_max);
+        header.pack_end(&win_min);
+    }
     header.pack_end(&settings_btn);
     {
         let w = window.clone();
