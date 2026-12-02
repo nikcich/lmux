@@ -124,6 +124,10 @@ extern "C" {
     fn lt_search_step(t: *mut LTermRaw, dir: c_int, index: *mut usize, total: *mut usize) -> c_int;
     fn lt_search_end(t: *mut LTermRaw);
     fn lt_search_matches(t: *mut LTermRaw, out: *mut c_int, max: usize) -> usize;
+    fn lt_set_theme(t: *mut LTermRaw, fg: *const u8, bg: *const u8, cursor: *const u8, palette: *const u8);
+    fn lt_set_scrollback(t: *mut LTermRaw, lines: usize);
+    fn lt_set_cursor_default(t: *mut LTermRaw, style: c_int, blink: c_int);
+    fn lt_take_notification(t: *mut LTermRaw, title: *mut u8, tcap: usize, tlen: *mut usize, body: *mut u8, bcap: usize, blen: *mut usize) -> c_int;
     fn lt_title(t: *mut LTermRaw, out: *mut u8, cap: usize) -> usize;
     fn lt_snapshot(
         t: *mut LTermRaw,
@@ -154,6 +158,8 @@ pub struct Snapshot {
     pub cursor_style: CursorStyle,
     pub cursor_blinking: bool,
     pub default_fg: [u8; 3],
+    #[allow(dead_code)]
+    pub default_bg: [u8; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -348,6 +354,41 @@ impl Term {
         (0..n).map(|i| (buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3])).collect()
     }
 
+    pub fn set_theme(&mut self, fg: [u8; 3], bg: [u8; 3], cursor: Option<[u8; 3]>, palette: Option<&[[u8; 3]; 256]>) {
+        let flat: Option<Vec<u8>> = palette.map(|p| p.iter().flat_map(|c| c.iter().copied()).collect());
+        unsafe {
+            lt_set_theme(
+                self.raw,
+                fg.as_ptr(),
+                bg.as_ptr(),
+                cursor.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                flat.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            )
+        }
+    }
+
+    pub fn set_scrollback(&mut self, lines: usize) {
+        unsafe { lt_set_scrollback(self.raw, lines) }
+    }
+
+    pub fn set_cursor_default(&mut self, style: Option<CursorStyle>, blink: Option<bool>) {
+        let s = match style {
+            None => -1,
+            Some(CursorStyle::Bar) => 0,
+            Some(CursorStyle::Block) => 1,
+            Some(CursorStyle::Underline) => 2,
+            Some(CursorStyle::Hollow) => 3,
+        };
+        unsafe { lt_set_cursor_default(self.raw, s, blink.map_or(-1, |b| b as c_int)) }
+    }
+
+    pub fn take_notification(&mut self) -> Option<(String, String)> {
+        let (mut t, mut b) = ([0u8; 512], [0u8; 2048]);
+        let (mut tl, mut bl) = (0usize, 0usize);
+        let ok = unsafe { lt_take_notification(self.raw, t.as_mut_ptr(), t.len(), &mut tl, b.as_mut_ptr(), b.len(), &mut bl) };
+        (ok != 0).then(|| (String::from_utf8_lossy(&t[..tl]).into_owned(), String::from_utf8_lossy(&b[..bl]).into_owned()))
+    }
+
     pub fn title(&self) -> String {
         let mut buf = [0u8; 256];
         let n = unsafe { lt_title(self.raw, buf.as_mut_ptr(), buf.len()) };
@@ -389,6 +430,7 @@ impl Term {
             },
             cursor_blinking: blink != 0,
             default_fg: fg,
+            default_bg: bg,
         })
     }
 }
@@ -510,5 +552,38 @@ mod search_tests {
         assert_eq!(t.search_set("zzz-not-there"), 0);
         t.search_end();
         assert!(!t.has_selection());
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn theme_colors_notifications_and_scrollback_apply() {
+        let mut t = Term::new(40, 4);
+        t.resize(40, 4, 8, 16);
+        let mut pal = [[0u8; 3]; 256];
+        pal[1] = [10, 20, 30];
+        t.set_theme([200, 201, 202], [1, 2, 3], Some([9, 9, 9]), Some(&pal));
+        t.set_scrollback(300);
+        t.set_cursor_default(Some(CursorStyle::Bar), Some(true));
+        t.write(b"\x1b[31mred\x1b[0m plain");
+        let mut cells = vec![LCell::default(); 160];
+        let snap = t.snapshot(&mut cells, 40, 4).unwrap();
+        assert_eq!(snap.default_fg, [200, 201, 202]);
+        assert_eq!(snap.default_bg, [1, 2, 3]);
+        assert_eq!(cells[0].fg, [10, 20, 30]);
+        assert_eq!(cells[5].fg, [200, 201, 202]);
+        for i in 0..20000 {
+            t.write(format!("line {i}\r\n").as_bytes());
+        }
+        let sb = t.scrollbar().unwrap();
+        assert!(sb.total < 5000, "scrollback should be capped well below 20000 lines, got {}", sb.total);
+
+        t.write(b"\x1b]9;Build finished\x07\x1b]777;notify;Claude Code;Waiting for input\x07");
+        assert_eq!(t.take_notification(), Some(("".into(), "Build finished".into())));
+        assert_eq!(t.take_notification(), Some(("Claude Code".into(), "Waiting for input".into())));
+        assert_eq!(t.take_notification(), None);
     }
 }

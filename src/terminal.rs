@@ -13,54 +13,81 @@ use gtk4::{
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
+use crate::config::{self, Config, Theme};
 use crate::keys;
 use crate::term::{
     Autoscroll, CursorStyle, LCell, Term, BLINK, BOLD, FAINT, INVERSE, INVISIBLE, ITALIC, OVERLINE,
     SPACER_HEAD, SPACER_TAIL, STRIKE, WIDE,
 };
 
-const DEFAULT_PX: f64 = 13.333;
 const PAD: f64 = 14.0;
-const THEME_BG: [u8; 3] = [0x26, 0x27, 0x22];
-const THEME_FG: [u8; 3] = [0xd8, 0xd8, 0xcc];
-const SEL_BG: [u8; 3] = [0x3d, 0x4a, 0x6b];
 const LINK_FG: [u8; 3] = [0x6c, 0xb6, 0xff];
 const SB_ZONE: f64 = 14.0;
 
-thread_local! {
-    static TERMS: RefCell<Vec<Weak<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
-    static FONT_PX: Cell<f64> = const { Cell::new(DEFAULT_PX) };
+#[derive(Clone)]
+struct Behavior {
+    bell: String,
+    copy_on_select: bool,
 }
 
-fn font_family() -> &'static str {
-    static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    FAMILY.get_or_init(|| {
-        for f in ["JetBrains Mono", "Hack", "Fira Code", "DejaVu Sans Mono"] {
-            let out = std::process::Command::new("fc-match")
-                .args(["-f", "%{family}", f])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .unwrap_or_default();
-            if out.split(',').any(|n| n.trim().eq_ignore_ascii_case(f)) {
-                return f.to_string();
-            }
+thread_local! {
+    static TERMS: RefCell<Vec<Weak<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
+    static ZOOM: Cell<f64> = const { Cell::new(0.0) };
+    static FAMILIES: RefCell<std::collections::HashMap<String, String>> = RefCell::new(std::collections::HashMap::new());
+    static BEHAVIOR: RefCell<Behavior> = RefCell::new(Behavior { bell: "both".into(), copy_on_select: false });
+}
+
+fn family_installed(name: &str) -> bool {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{family}", name])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    out.split(',').any(|n| n.trim().eq_ignore_ascii_case(name))
+}
+
+fn auto_family() -> String {
+    for f in ["JetBrains Mono", "Hack", "Fira Code", "DejaVu Sans Mono"] {
+        if family_installed(f) {
+            return f.to_string();
         }
-        "monospace".to_string()
+    }
+    "monospace".to_string()
+}
+
+fn resolve_family(want: &str) -> String {
+    let want = want.trim().to_string();
+    FAMILIES.with(|m| {
+        if let Some(v) = m.borrow().get(&want) {
+            return v.clone();
+        }
+        let v = if want.is_empty() || !family_installed(&want) { auto_family() } else { want.clone() };
+        m.borrow_mut().insert(want, v.clone());
+        v
     })
 }
 
-fn font_desc(px: f64, bold: bool, italic: bool) -> pango::FontDescription {
+fn current_px(cfg: &Config) -> f64 {
+    (cfg.terminal.font_size.clamp(5.0, 48.0) * 96.0 / 72.0 + ZOOM.with(|z| z.get())).clamp(7.0, 64.0)
+}
+
+fn font_desc(family: &str, px: f64, bold: bool, italic: bool) -> pango::FontDescription {
     let mut fd = pango::FontDescription::new();
-    fd.set_family(font_family());
+    fd.set_family(family);
     fd.set_absolute_size(px * pango::SCALE as f64);
     fd.set_weight(if bold { pango::Weight::Bold } else { pango::Weight::Normal });
     fd.set_style(if italic { pango::Style::Italic } else { pango::Style::Normal });
     fd
 }
 
-fn font_set(px: f64) -> [pango::FontDescription; 4] {
-    [font_desc(px, false, false), font_desc(px, true, false), font_desc(px, false, true), font_desc(px, true, true)]
+fn font_set(family: &str, px: f64) -> [pango::FontDescription; 4] {
+    [
+        font_desc(family, px, false, false),
+        font_desc(family, px, true, false),
+        font_desc(family, px, false, true),
+        font_desc(family, px, true, true),
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -70,9 +97,9 @@ struct Metrics {
     text_h: f64,
 }
 
-fn compute_metrics(area: &DrawingArea, px: f64) -> Metrics {
+fn compute_metrics(area: &DrawingArea, family: &str, px: f64) -> Metrics {
     let layout = area.create_pango_layout(Some("M"));
-    layout.set_font_description(Some(&font_desc(px, false, false)));
+    layout.set_font_description(Some(&font_desc(family, px, false, false)));
     let (w, h) = layout.size();
     let scale = pango::SCALE as f64;
     let text_h = h as f64 / scale;
@@ -94,6 +121,8 @@ struct State {
     rows: i32,
     m: Metrics,
     px: f64,
+    family: String,
+    theme: Theme,
     fonts: [pango::FontDescription; 4],
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -488,25 +517,63 @@ fn relayout(st: &Rc<RefCell<State>>, w: i32, h: i32, force: bool) {
     }
 }
 
-fn apply_font(st: &Rc<RefCell<State>>, px: f64) {
+fn apply_font(st: &Rc<RefCell<State>>, family: &str, px: f64) {
     let area = st.borrow().area.upgrade();
     let Some(area) = area else { return };
     {
         let mut s = st.borrow_mut();
         s.px = px;
-        s.fonts = font_set(px);
-        s.m = compute_metrics(&area, px);
+        s.family = family.to_string();
+        s.fonts = font_set(family, px);
+        s.m = compute_metrics(&area, family, px);
     }
     relayout(st, area.width(), area.height(), true);
 }
 
-pub fn zoom(delta: f64) {
-    let px = if delta == 0.0 { DEFAULT_PX } else { (FONT_PX.with(|f| f.get()) + delta).clamp(7.0, 40.0) };
-    FONT_PX.with(|f| f.set(px));
+fn apply_state_cfg(s: &mut State, cfg: &Config) {
+    let th = config::resolve_theme(cfg);
+    let pal = config::palette256(&th);
+    s.term.set_theme(th.fg, th.bg, th.cursor, pal.as_ref());
+    s.theme = th;
+    s.term.set_scrollback(cfg.terminal.scrollback_lines as usize);
+    let style = match cfg.terminal.cursor_style.as_str() {
+        "block" => Some(CursorStyle::Block),
+        "bar" => Some(CursorStyle::Bar),
+        "underline" => Some(CursorStyle::Underline),
+        _ => None,
+    };
+    let blink = match cfg.terminal.cursor_blink.as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    s.term.set_cursor_default(style, blink);
+}
+
+pub fn apply_config(cfg: &Config) {
+    BEHAVIOR.with(|b| {
+        *b.borrow_mut() = Behavior { bell: cfg.terminal.bell.clone(), copy_on_select: cfg.terminal.copy_on_select };
+    });
+    let family = resolve_family(&cfg.terminal.font_family);
+    let px = current_px(cfg);
     let all: Vec<_> = TERMS.with(|t| t.borrow().iter().filter_map(|w| w.upgrade()).collect());
     for st in all {
-        apply_font(&st, px);
+        let (font_changed, area) = {
+            let mut s = st.borrow_mut();
+            apply_state_cfg(&mut s, cfg);
+            ((s.family != family) || (s.px - px).abs() > 0.01, s.area.upgrade())
+        };
+        if font_changed {
+            apply_font(&st, &family, px);
+        } else if let Some(a) = area {
+            a.queue_draw();
+        }
     }
+}
+
+pub fn zoom(delta: f64) {
+    ZOOM.with(|z| z.set(if delta == 0.0 { 0.0 } else { z.get() + delta }));
+    apply_config(&config::current());
 }
 
 fn open_uri(uri: &str) {
@@ -704,14 +771,20 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
     area.set_can_focus(true);
     area.set_cursor_from_name(Some("text"));
 
-    let px = FONT_PX.with(|f| f.get());
-    let m = compute_metrics(&area, px);
+    let cfg = config::current();
+    let family = resolve_family(&cfg.terminal.font_family);
+    let px = current_px(&cfg);
+    let m = compute_metrics(&area, &family, px);
     let (cols, rows) = (80i32, 24i32);
 
     let pair = native_pty_system()
         .openpty(PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 })
         .expect("openpty failed");
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    let shell = if !cfg.terminal.shell.trim().is_empty() {
+        cfg.terminal.shell.trim().to_string()
+    } else {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())
+    };
     let mut cmd = CommandBuilder::new(shell);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -751,7 +824,9 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
         rows,
         m,
         px,
-        fonts: font_set(px),
+        family: family.clone(),
+        theme: config::resolve_theme(&cfg),
+        fonts: font_set(&family, px),
         writer,
         master: pair.master,
         killer,
@@ -778,6 +853,7 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
         t.retain(|w| w.strong_count() > 0);
         t.push(Rc::downgrade(&state));
     });
+    apply_state_cfg(&mut state.borrow_mut(), &cfg);
 
     {
         let state = state.clone();
@@ -799,12 +875,17 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                             s.term.take_bell()
                         };
                         if bell {
-                            if let Some(d) = gdk::Display::default() {
-                                d.beep();
+                            let mode = BEHAVIOR.with(|b| b.borrow().bell.clone());
+                            if matches!(mode.as_str(), "both" | "sound") {
+                                if let Some(d) = gdk::Display::default() {
+                                    d.beep();
+                                }
                             }
-                            state.borrow_mut().bell_until = Some(Instant::now() + Duration::from_millis(140));
-                            let a = area.clone();
-                            glib::timeout_add_local_once(Duration::from_millis(170), move || a.queue_draw());
+                            if matches!(mode.as_str(), "both" | "visual") {
+                                state.borrow_mut().bell_until = Some(Instant::now() + Duration::from_millis(140));
+                                let a = area.clone();
+                                glib::timeout_add_local_once(Duration::from_millis(170), move || a.queue_draw());
+                            }
                         }
                         area.queue_draw();
                     }
@@ -1111,6 +1192,9 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                     drop(s);
                     if has {
                         copy_selection(&state, true);
+                        if BEHAVIOR.with(|b| b.borrow().copy_on_select) {
+                            copy_selection(&state, false);
+                        }
                     }
                     area.queue_draw();
                 }
@@ -1268,6 +1352,7 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
             let sb = s.term.scrollbar();
             let sb_visible = s.sb_drag || s.sb_show_until.is_some_and(|t| Instant::now() < t);
             let bell = s.bell_until.is_some_and(|t| Instant::now() < t);
+            let theme = s.theme.clone();
             let sb_drag = s.sb_drag;
             let matches = if s.search_needle.is_some() { s.term.search_matches() } else { Vec::new() };
             drop(s);
@@ -1281,7 +1366,7 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
 
             let rgb = |c: [u8; 3], a: f64| cr.set_source_rgba(c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0, a);
 
-            rgb(THEME_BG, 1.0);
+            rgb(theme.bg, 1.0);
             cr.rectangle(0.0, 0.0, w as f64, h as f64);
             let _ = cr.fill();
             cr.translate(PAD, PAD);
@@ -1292,15 +1377,15 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
             let text_phase = cursor_phase;
 
             let eff = |c: &LCell| -> ([u8; 3], Option<[u8; 3]>) {
-                let mut fg = if c.fg == snap.default_fg { THEME_FG } else { c.fg };
+                let mut fg = if c.fg == snap.default_fg { theme.fg } else { c.fg };
                 let mut bg = if c.has_bg != 0 { Some(c.bg) } else { None };
                 if c.flags & INVERSE != 0 {
                     let nb = fg;
-                    fg = bg.unwrap_or(THEME_BG);
+                    fg = bg.unwrap_or(theme.bg);
                     bg = Some(nb);
                 }
                 if c.selected != 0 {
-                    bg = Some(SEL_BG);
+                    bg = Some(theme.selection);
                 }
                 (fg, bg)
             };
@@ -1488,7 +1573,7 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                 let (px, py) = (cx as f64 * cw, cy as f64 * ch);
                 let show = !snap.cursor_blinking || !focused || cursor_phase;
                 if show {
-                    rgb(THEME_FG, 0.9);
+                    rgb(theme.cursor.unwrap_or(theme.fg), 0.9);
                     if !focused || snap.cursor_style == CursorStyle::Hollow {
                         cr.set_line_width(1.0);
                         cr.rectangle(px + 0.5, py + 0.5, cw * cwid - 1.0, ch - 1.0);
@@ -1508,7 +1593,7 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                                 let _ = cr.fill();
                                 if let Some(t) = c.text() {
                                     if c.flags & INVISIBLE == 0 {
-                                        draw_run(&t, cx, py, THEME_BG, 1.0, ((c.flags & BOLD != 0) as usize) | (((c.flags & ITALIC != 0) as usize) << 1));
+                                        draw_run(&t, cx, py, theme.bg, 1.0, ((c.flags & BOLD != 0) as usize) | (((c.flags & ITALIC != 0) as usize) << 1));
                                     }
                                 }
                             }
@@ -1524,10 +1609,10 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>) -> TermHa
                 layout.set_text(&preedit);
                 pangocairo::functions::update_layout(cr, &layout);
                 let (lw, _) = layout.pixel_size();
-                rgb(SEL_BG, 1.0);
+                rgb(theme.selection, 1.0);
                 cr.rectangle(px, py, lw as f64, ch);
                 let _ = cr.fill();
-                rgb(THEME_FG, 1.0);
+                rgb(theme.fg, 1.0);
                 cr.move_to(px, py + y_off);
                 pangocairo::functions::show_layout(cr, &layout);
                 cr.rectangle(px, py + ch - 2.0, lw as f64, 1.0);

@@ -1,6 +1,8 @@
+mod config;
 mod icons;
 mod keys;
 mod pane;
+mod settings;
 mod term;
 mod terminal;
 
@@ -92,6 +94,19 @@ row:selected .wsclose { color: #ffffff; }
 .tabmenu button.swatch:hover { box-shadow: 0 0 0 2px #3a3a36; }
 .tabmenu button.swatch.sel { box-shadow: 0 0 0 2px #2a2a27, 0 0 0 3.5px #ececE4; }
 .tabmenu button.swatch.cnone, .tabmenu button.swatch.cnone:hover { background: transparent; border: 1.5px dashed #5a5a52; }
+
+.settings { background: #262622; }
+.stitle { font-size: 12px; font-weight: 600; letter-spacing: 0.3px; color: #8d8d83; padding: 0 4px 8px 4px; }
+.sgroup { background: #1f1f1d; border: 1px solid #181816; border-radius: 12px; }
+.srow { padding: 14px 16px; }
+.srow-title { font-weight: 500; font-size: 13px; color: #ececE4; }
+.srow-desc { font-size: 12px; color: #858579; }
+.ssep { background: #181816; min-height: 1px; }
+.sbanner { background: rgba(229, 72, 77, 0.16); color: #ff9b9e; border-radius: 10px; padding: 10px 12px; }
+.sbutton { padding: 7px 14px; border-radius: 8px; background: #2b2b28; border: none; box-shadow: none; color: #dcdcd2; }
+.sbutton:hover { background: #33332f; }
+.settings dropdown > button, .settings spinbutton, .settings entry { min-height: 32px; border-radius: 8px; background: #2b2b28; border: none; box-shadow: none; color: #ececE4; }
+.swatchstrip { border-radius: 8px; }
 
 .panebar { background: #1b1b19; min-height: 40px; padding: 0 8px 0 6px; border-bottom: none; }
 .panetab { padding: 0 8px 0 12px; margin: 6px 2px 0 2px; background: transparent; color: #8d8d83; border-radius: 9px 9px 0 0; min-height: 34px; font-size: 13px; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out; }
@@ -712,10 +727,19 @@ fn build_ui(app: &Application) {
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(true);
     }
+    config::init();
     let provider = gtk4::CssProvider::new();
-    provider.load_from_data(CSS);
     if let Some(display) = gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(&display, &provider, gtk4::STYLE_PROVIDER_PRIORITY_USER);
+    }
+    {
+        let apply = move |cfg: &config::Config| {
+            let th = config::resolve_theme(cfg);
+            provider.load_from_data(&config::remap_css(CSS, th.bg, th.fg));
+            terminal::apply_config(cfg);
+        };
+        apply(&config::current());
+        config::subscribe(apply);
     }
 
     let (win_w, win_h) = std::env::var("LMUX_WINDOW_SIZE")
@@ -750,9 +774,15 @@ fn build_ui(app: &Application) {
     win_close.add_css_class("winclose");
     let win_max = icon_button(Icon::Maximize, 16, Some("Maximize"));
     let win_min = icon_button(Icon::Minimize, 16, Some("Minimize"));
+    let settings_btn = icon_button(Icon::Settings, 18, Some("Settings (Ctrl+,)"));
     header.pack_end(&win_close);
     header.pack_end(&win_max);
     header.pack_end(&win_min);
+    header.pack_end(&settings_btn);
+    {
+        let w = window.clone();
+        settings_btn.connect_clicked(move |_| settings::open(&w));
+    }
     {
         let w = window.clone();
         win_close.connect_clicked(move |_| w.close());
@@ -866,6 +896,10 @@ fn build_ui(app: &Application) {
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
             let len = st.wss.borrow().len();
+            if ctrl && !shift && !alt && key == gdk::Key::comma {
+                settings::open(&st.window);
+                return Propagation::Stop;
+            }
             if ctrl && shift {
                 match key {
                     gdk::Key::N | gdk::Key::n => {

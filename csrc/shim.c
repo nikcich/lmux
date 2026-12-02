@@ -26,6 +26,8 @@ typedef struct {
   GhosttyMouseEncoder mouse;
   GhosttyMouseEvent mouse_ev;
   GhosttySearch search;
+  struct LNote { char *title; char *body; } notes[16];
+  int note_count;
   uint8_t *resp;
   size_t resp_len, resp_cap;
   int bell;
@@ -39,6 +41,14 @@ static void on_write_pty(GhosttyTerminal t, void *ud, const uint8_t *data, size_
   }
   memcpy(lt->resp + lt->resp_len, data, len);
   lt->resp_len += len;
+}
+
+static void on_notification(GhosttyTerminal t, void *ud, const GhosttyTerminalDesktopNotification *n) {
+  LTerm *lt = ud;
+  if (lt->note_count >= 16) return;
+  struct LNote *slot = &lt->notes[lt->note_count++];
+  slot->title = strndup((const char *)n->title.ptr ? (const char *)n->title.ptr : "", n->title.len);
+  slot->body = strndup((const char *)n->body.ptr ? (const char *)n->body.ptr : "", n->body.len);
 }
 
 static void on_bell(GhosttyTerminal t, void *ud) {
@@ -63,10 +73,12 @@ LTerm *lt_new(uint16_t cols, uint16_t rows) {
   ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_USERDATA, lt);
   ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)on_write_pty);
   ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_BELL, (const void *)on_bell);
+  ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION, (const void *)on_notification);
   return lt;
 }
 
 void lt_free(LTerm *lt) {
+  for (int i = 0; i < lt->note_count; i++) { free(lt->notes[i].title); free(lt->notes[i].body); }
   if (lt->search) ghostty_search_free(lt->search);
   ghostty_selection_gesture_free(lt->gesture, lt->term);
   ghostty_selection_gesture_event_free(lt->ev_press);
@@ -467,4 +479,63 @@ size_t lt_search_matches(LTerm *lt, int *out, size_t max) {
     n++;
   }
   return n;
+}
+
+/* palette: 256*3 bytes or NULL for the library default; cursor may be NULL. */
+void lt_set_theme(LTerm *lt, const uint8_t *fg, const uint8_t *bg, const uint8_t *cursor, const uint8_t *palette) {
+  GhosttyColorRgb f = {fg[0], fg[1], fg[2]};
+  GhosttyColorRgb b = {bg[0], bg[1], bg[2]};
+  ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &f);
+  ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &b);
+  if (cursor) {
+    GhosttyColorRgb c = {cursor[0], cursor[1], cursor[2]};
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &c);
+  } else {
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, NULL);
+  }
+  if (palette) {
+    GhosttyColorRgb pal[256];
+    for (int i = 0; i < 256; i++) { pal[i].r = palette[i * 3]; pal[i].g = palette[i * 3 + 1]; pal[i].b = palette[i * 3 + 2]; }
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, pal);
+  } else {
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, NULL);
+  }
+}
+
+/* lines == 0 means unlimited */
+void lt_set_scrollback(LTerm *lt, size_t lines) {
+  size_t v = lines == 0 ? (size_t)-1 : lines;
+  ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &v);
+}
+
+/* style: -1 library default, else GhosttyCursorStyle. blink: -1 default, 0/1 */
+void lt_set_cursor_default(LTerm *lt, int style, int blink) {
+  if (style < 0) {
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, NULL);
+  } else {
+    GhosttyCursorStyle s = (GhosttyCursorStyle)style;
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &s);
+  }
+  if (blink < 0) {
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, NULL);
+  } else {
+    bool b = blink != 0;
+    ghostty_terminal_set(lt->term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &b);
+  }
+}
+
+/* Pops the oldest queued OSC 9/777 notification. Returns 1 if one was written. */
+int lt_take_notification(LTerm *lt, uint8_t *title, size_t tcap, size_t *tlen, uint8_t *body, size_t bcap, size_t *blen) {
+  if (lt->note_count == 0) return 0;
+  struct LNote n = lt->notes[0];
+  memmove(&lt->notes[0], &lt->notes[1], sizeof(struct LNote) * (size_t)(lt->note_count - 1));
+  lt->note_count--;
+  size_t tl = strlen(n.title), bl = strlen(n.body);
+  *tlen = tl < tcap ? tl : tcap;
+  *blen = bl < bcap ? bl : bcap;
+  memcpy(title, n.title, *tlen);
+  memcpy(body, n.body, *blen);
+  free(n.title);
+  free(n.body);
+  return 1;
 }

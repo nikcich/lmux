@@ -18,6 +18,7 @@ pub enum Icon {
     Terminal,
     ChevronUp,
     ChevronDown,
+    Settings,
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -93,6 +94,16 @@ fn draw(kind: Icon, cr: &cairo::Context) {
             cr.line_to(8.0, 10.0);
             cr.line_to(12.0, 6.0);
             let _ = cr.stroke();
+        }
+        Icon::Settings => {
+            for (y, kx) in [(4.5, 10.0), (8.0, 6.0), (11.5, 10.5)] {
+                cr.move_to(2.5, y);
+                cr.line_to(13.5, y);
+                let _ = cr.stroke();
+                cr.arc(kx, y, 1.9, 0.0, 2.0 * PI);
+                let _ = cr.fill_preserve();
+                let _ = cr.stroke();
+            }
         }
         Icon::Sidebar => {
             rounded_rect(cr, 2.0, 3.0, 12.0, 10.0, 2.2);
