@@ -26,6 +26,15 @@ struct Response {
     error: String,
 }
 
+/// PATH for child terminals: puts the running app's directory first when it is not on PATH yet, so `lmux` typed
+/// inside an lmux terminal is always the copy that is running (e.g. a dev build next to an older installed one).
+pub fn child_path(exe_dir: &str, path: &str) -> Option<String> {
+    if exe_dir.is_empty() || path.split(':').any(|p| p == exe_dir) {
+        return None;
+    }
+    Some(if path.is_empty() { exe_dir.to_string() } else { format!("{exe_dir}:{path}") })
+}
+
 pub fn socket_path() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -252,6 +261,14 @@ mod tests {
         assert_eq!(try_run_cli(&["lmux".to_string(), "notify".to_string(), "hi".to_string()]), Some(2));
         std::env::remove_var("LMUX_SOCKET");
         std::env::remove_var("LMUX_TAB_ID");
+    }
+
+    #[test]
+    fn child_path_only_prepends_a_missing_directory() {
+        assert_eq!(child_path("/opt/lmux/bin", "/usr/bin:/bin"), Some("/opt/lmux/bin:/usr/bin:/bin".into()));
+        assert_eq!(child_path("/usr/bin", "/usr/local/bin:/usr/bin:/bin"), None);
+        assert_eq!(child_path("/x", ""), Some("/x".into()));
+        assert_eq!(child_path("", "/usr/bin"), None);
     }
 
     #[test]

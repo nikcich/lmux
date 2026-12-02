@@ -1601,7 +1601,12 @@ fn build_ui(app: &Application) {
         let path = ipc::socket_path();
         match ipc::bind(&path) {
             Ok(listener) => {
-                terminal::set_child_env(vec![("LMUX_SOCKET".to_string(), path.to_string_lossy().into_owned())]);
+                let mut env = vec![("LMUX_SOCKET".to_string(), path.to_string_lossy().into_owned())];
+                let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_string_lossy().into_owned()));
+                if let Some(p) = exe_dir.and_then(|d| ipc::child_path(&d, &std::env::var("PATH").unwrap_or_default())) {
+                    env.push(("PATH".to_string(), p));
+                }
+                terminal::set_child_env(env);
                 ipc::serve(listener, move |r| {
                     let _ = tx.send_blocking(r);
                 });
