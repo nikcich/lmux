@@ -610,6 +610,7 @@ impl App {
 }
 
 fn build_ui(app: &Application) {
+    gtk4::Window::set_default_icon_name("dev.lmux.app");
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(true);
     }

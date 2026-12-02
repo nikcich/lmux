@@ -26,6 +26,7 @@ mkdir -p "$STAGE/bin" "$STAGE/share/applications"
 install -m755 "$BIN" "$STAGE/bin/lmux"
 strip "$STAGE/bin/lmux" || true
 install -m644 packaging/dev.lmux.app.desktop "$STAGE/share/applications/"
+(cd packaging/icons && find hicolor -type f \( -name '*.png' -o -name '*.svg' \) -exec install -Dm644 {} "../../$STAGE/share/icons/{}" \;)
 cp README.md "$STAGE/"
 tar -C "$OUT" -czf "$OUT/lmux-$VERSION-linux-$ARCH.tar.gz" "lmux-$VERSION-linux-$ARCH"
 rm -rf "$STAGE"
@@ -35,6 +36,7 @@ mkdir -p "$DEB/DEBIAN" "$DEB/usr/bin" "$DEB/usr/share/applications"
 install -m755 "$BIN" "$DEB/usr/bin/lmux"
 strip "$DEB/usr/bin/lmux" || true
 install -m644 packaging/dev.lmux.app.desktop "$DEB/usr/share/applications/"
+(cd packaging/icons && find hicolor -type f \( -name '*.png' -o -name '*.svg' \) -exec install -Dm644 {} "../../$DEB/usr/share/icons/{}" \;)
 SIZE_KB=$(du -sk "$DEB/usr" | cut -f1)
 cat > "$DEB/DEBIAN/control" <<CONTROL
 Package: lmux
