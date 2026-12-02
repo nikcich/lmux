@@ -177,6 +177,7 @@ pub struct Pane {
     bar: GBox,
     scroller: ScrolledWindow,
     search: GBox,
+    zoom_badge: Label,
     search_entry: Entry,
     search_label: Label,
     tabs_box: GBox,
@@ -257,6 +258,11 @@ impl Pane {
         }
         bar.append(&scroller);
         bar.append(&spacer);
+        let zoom_badge = Label::new(Some("ZOOMED"));
+        zoom_badge.add_css_class("zoombadge");
+        zoom_badge.set_valign(gtk4::Align::Center);
+        zoom_badge.set_visible(false);
+        bar.append(&zoom_badge);
         bar.append(&plus);
         bar.append(&right);
         bar.append(&down);
@@ -328,6 +334,7 @@ impl Pane {
             bar: bar.clone(),
             scroller,
             search,
+            zoom_badge,
             search_entry,
             search_label,
             tabs_box,
@@ -985,6 +992,15 @@ impl Pane {
         let id = tab.id;
         self.insert_tab(tab, None);
         self.select_tab(id);
+    }
+
+    pub fn set_zoomed(&self, on: bool) {
+        self.zoom_badge.set_visible(on);
+        if on {
+            self.root.add_css_class("zoomed");
+        } else {
+            self.root.remove_css_class("zoomed");
+        }
     }
 
     pub fn active_index(&self) -> usize {

@@ -8,6 +8,7 @@ use gtk4::{
 };
 
 use crate::config::{self, Config};
+use crate::keymap;
 
 thread_local! {
     static OPEN: RefCell<Option<Window>> = const { RefCell::new(None) };
@@ -239,6 +240,21 @@ pub fn open(parent: &impl IsA<Window>) {
         row("Highlight panes", "Draw a ring around panes that need your attention.", &ring_sw),
         row("Bell counts as unread", "A bell in a pane you are not looking at marks it unread.", &bellmark_sw),
     ]));
+
+    let key_rows: Vec<GBox> = keymap::bindings()
+        .into_iter()
+        .map(|(label, acc)| {
+            let l = Label::new(Some(&acc));
+            l.add_css_class("kbd");
+            row(label, "", &l)
+        })
+        .collect();
+    content.append(&group("Shortcuts", key_rows));
+    let note = Label::new(Some("To change a shortcut, add it under [keys] in config.toml, for example split_right = \"ctrl+alt+r\". An empty string turns it off."));
+    note.add_css_class("srow-desc");
+    note.set_wrap(true);
+    note.set_xalign(0.0);
+    content.append(&note);
 
     let footer = GBox::new(Orientation::Horizontal, 10);
     footer.set_halign(Align::End);

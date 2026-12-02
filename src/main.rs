@@ -1,5 +1,6 @@
 mod config;
 mod icons;
+mod keymap;
 mod keys;
 mod pane;
 mod session;
@@ -20,6 +21,7 @@ use gtk4::{
 };
 
 use icons::{icon_button, icon_widget, Icon};
+use keymap::Action;
 use pane::{menu_item, new_menu_popover, show_menu, Callbacks, Edge, Pane};
 
 const PALETTE: [(&str, &str); 8] = [
@@ -109,6 +111,11 @@ row:selected .wsclose { color: #ffffff; }
 .settings dropdown > button, .settings spinbutton, .settings entry { min-height: 32px; border-radius: 8px; background: #2b2b28; border: none; box-shadow: none; color: #ececE4; }
 .swatchstrip { border-radius: 8px; }
 
+.sidebar row.drop-before { box-shadow: inset 0 3px 0 #0a84ff; }
+.sidebar row.drop-after { box-shadow: inset 0 -3px 0 #0a84ff; }
+.zoombadge { font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #0a84ff; background: rgba(10, 132, 255, 0.14); border-radius: 6px; padding: 2px 7px; margin: 0 6px; }
+.pane.zoomed .panebar { box-shadow: inset 0 -2px 0 rgba(10, 132, 255, 0.55); }
+.kbd { font-family: monospace; font-size: 12px; color: #c8c8be; background: #2b2b28; border-radius: 6px; padding: 3px 9px; }
 .panebar { background: #1b1b19; min-height: 40px; padding: 0 8px 0 6px; border-bottom: none; }
 .panetab { padding: 0 8px 0 12px; margin: 6px 2px 0 2px; background: transparent; color: #8d8d83; border-radius: 9px 9px 0 0; min-height: 34px; font-size: 13px; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out; }
 .panetab:hover { background: #232321; color: #c8c8be; }
@@ -142,6 +149,18 @@ popover.background > arrow { background: transparent; border: none; min-width: 0
 .tabmenu entry { margin: 4px; min-height: 32px; padding: 0 10px; border-radius: 8px; }
 ";
 
+thread_local! {
+    static DRAG_WS: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 struct Ws {
     id: String,
     holder: GBox,
@@ -154,6 +173,7 @@ struct Ws {
     custom_title: RefCell<Option<String>>,
     color: Cell<Option<usize>>,
     panes: RefCell<Vec<Rc<Pane>>>,
+    zoomed: RefCell<Vec<Widget>>,
     fallback: String,
 }
 
@@ -320,6 +340,7 @@ impl App {
             custom_title: RefCell::new(None),
             color: Cell::new(None),
             panes: RefCell::new(Vec::new()),
+            zoomed: RefCell::new(Vec::new()),
             fallback,
         });
         self.wss.borrow_mut().push(ws.clone());
@@ -335,6 +356,26 @@ impl App {
                 }
             });
             row.add_controller(g);
+        }
+        {
+            let src = gtk4::DragSource::new();
+            src.set_actions(gdk::DragAction::MOVE);
+            let wid = id.clone();
+            src.connect_prepare(move |_, _, _| {
+                DRAG_WS.with(|d| *d.borrow_mut() = Some(wid.clone()));
+                Some(gdk::ContentProvider::for_value(&"lmux-workspace".to_value()))
+            });
+            let rw = row.clone();
+            src.connect_drag_begin(move |s, _| {
+                let paintable = gtk4::WidgetPaintable::new(Some(&rw));
+                s.set_icon(Some(&paintable), 20, 20);
+            });
+            let app = self.clone();
+            src.connect_drag_end(move |_, _, _| {
+                DRAG_WS.with(|d| *d.borrow_mut() = None);
+                app.clear_drop_marks();
+            });
+            row.add_controller(src);
         }
 
         self.stack.add_named(&holder, Some(&id));
@@ -608,6 +649,7 @@ impl App {
     }
 
     fn split(self: &Rc<Self>, ws: &Rc<Ws>, pane: &Rc<Pane>, orient: Orientation) {
+        self.unzoom(ws);
         let newp = self.new_pane(ws);
         let cwd = pane.active_tab().and_then(|t| t.term.cwd());
         newp.add_tab_cwd(None, cwd);
@@ -616,6 +658,7 @@ impl App {
     }
 
     fn drop_edge(self: &Rc<Self>, ws: &Rc<Ws>, target: &Rc<Pane>, edge: Edge, id: u64) {
+        self.unzoom(ws);
         let Some((_, src)) = pane::lookup(id) else { return };
         if Rc::ptr_eq(&src, target) && src.tabs.borrow().len() <= 1 {
             return;
@@ -633,6 +676,7 @@ impl App {
     }
 
     fn close_pane(self: &Rc<Self>, ws: &Rc<Ws>, pane: &Rc<Pane>) {
+        self.unzoom(ws);
         {
             let mut panes = ws.panes.borrow_mut();
             match panes.iter().position(|p| Rc::ptr_eq(p, pane)) {
@@ -663,6 +707,210 @@ impl App {
                 }
             }
             None => self.remove_workspace(&ws.id),
+        }
+    }
+
+    fn target_pane(&self) -> Option<(Rc<Ws>, Rc<Pane>)> {
+        let ws = self.selected()?;
+        let pane = self.focused_pane().or_else(|| self.active_pane(&ws))?;
+        Some((ws, pane))
+    }
+
+    fn run_action(self: &Rc<Self>, action: Action) {
+        let len = self.wss.borrow().len();
+        let cur = self.list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
+        match action {
+            Action::NewWorkspace => self.add_workspace(),
+            Action::NewTab => {
+                if let Some((_, p)) = self.target_pane() {
+                    p.add_tab();
+                }
+            }
+            Action::CloseTab => {
+                if let Some((_, p)) = self.target_pane() {
+                    p.close_active_tab();
+                }
+            }
+            Action::SplitRight | Action::SplitDown => {
+                let o = if action == Action::SplitRight { Orientation::Horizontal } else { Orientation::Vertical };
+                if let Some((ws, p)) = self.target_pane() {
+                    self.split(&ws, &p, o);
+                }
+            }
+            Action::ToggleSidebar => self.sidebar.set_visible(!self.sidebar.is_visible()),
+            Action::NextTab | Action::PrevTab => {
+                if let Some((_, p)) = self.target_pane() {
+                    p.cycle(if action == Action::NextTab { 1 } else { -1 });
+                }
+            }
+            Action::NextWorkspace if len > 0 => self.select((cur + 1) % len),
+            Action::PrevWorkspace if len > 0 => self.select((cur + len - 1) % len),
+            Action::GoWorkspace(n) if (n as usize) >= 1 && (n as usize) <= len => self.select(n as usize - 1),
+            Action::FocusLeft => self.focus_dir(Dir::Left),
+            Action::FocusRight => self.focus_dir(Dir::Right),
+            Action::FocusUp => self.focus_dir(Dir::Up),
+            Action::FocusDown => self.focus_dir(Dir::Down),
+            Action::ResizeLeft => self.resize_dir(Dir::Left),
+            Action::ResizeRight => self.resize_dir(Dir::Right),
+            Action::ResizeUp => self.resize_dir(Dir::Up),
+            Action::ResizeDown => self.resize_dir(Dir::Down),
+            Action::ZoomPane => self.toggle_zoom(),
+            Action::MoveWorkspaceUp => self.move_workspace(-1),
+            Action::MoveWorkspaceDown => self.move_workspace(1),
+            Action::JumpUnread => {}
+            Action::Settings => settings::open(&self.window),
+            _ => {}
+        }
+    }
+
+    fn focus_dir(&self, dir: Dir) {
+        let Some((ws, cur)) = self.target_pane() else { return };
+        let root: Widget = ws.holder.clone().upcast();
+        let Some(cr) = cur.root.compute_bounds(&root) else { return };
+        let (cx0, cy0, cx1, cy1) = (cr.x(), cr.y(), cr.x() + cr.width(), cr.y() + cr.height());
+        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| a1.min(b1) - a0.max(b0);
+        let mut best: Option<(f32, f32, Rc<Pane>)> = None;
+        for p in ws.panes.borrow().iter() {
+            if Rc::ptr_eq(p, &cur) || !p.root.is_mapped() {
+                continue;
+            }
+            let Some(r) = p.root.compute_bounds(&root) else { continue };
+            let (x0, y0, x1, y1) = (r.x(), r.y(), r.x() + r.width(), r.y() + r.height());
+            let (gap, ov) = match dir {
+                Dir::Left => (cx0 - x1, overlap(y0, y1, cy0, cy1)),
+                Dir::Right => (x0 - cx1, overlap(y0, y1, cy0, cy1)),
+                Dir::Up => (cy0 - y1, overlap(x0, x1, cx0, cx1)),
+                Dir::Down => (y0 - cy1, overlap(x0, x1, cx0, cx1)),
+            };
+            if gap < -4.0 || ov <= 0.0 {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((bg, bo, _)) => gap < *bg - 0.5 || ((gap - *bg).abs() <= 0.5 && ov > *bo),
+            };
+            if better {
+                best = Some((gap, ov, p.clone()));
+            }
+        }
+        if let Some((_, _, p)) = best {
+            p.focus_active();
+        }
+    }
+
+    fn resize_dir(&self, dir: Dir) {
+        let Some((_, cur)) = self.target_pane() else { return };
+        let want = if matches!(dir, Dir::Left | Dir::Right) { Orientation::Horizontal } else { Orientation::Vertical };
+        let mut w: Option<Widget> = cur.root.parent();
+        while let Some(node) = w {
+            if let Some(p) = node.downcast_ref::<Paned>() {
+                if p.orientation() == want {
+                    let total = if want == Orientation::Horizontal { p.width() } else { p.height() };
+                    let delta = if matches!(dir, Dir::Right | Dir::Down) { 48 } else { -48 };
+                    p.set_position((p.position() + delta).clamp(60, (total - 60).max(60)));
+                    return;
+                }
+            }
+            w = node.parent();
+        }
+    }
+
+    fn toggle_zoom(&self) {
+        let Some((ws, cur)) = self.target_pane() else { return };
+        if !ws.zoomed.borrow().is_empty() {
+            self.unzoom(&ws);
+            return;
+        }
+        let holder: Widget = ws.holder.clone().upcast();
+        let mut hidden = Vec::new();
+        let mut child: Widget = cur.root.clone().upcast();
+        while let Some(parent) = child.parent() {
+            if parent == holder {
+                break;
+            }
+            if let Some(p) = parent.downcast_ref::<Paned>() {
+                let other = if p.start_child().as_ref() == Some(&child) { p.end_child() } else { p.start_child() };
+                if let Some(o) = other {
+                    o.set_visible(false);
+                    hidden.push(o);
+                }
+            }
+            child = parent;
+        }
+        if hidden.is_empty() {
+            return;
+        }
+        cur.set_zoomed(true);
+        *ws.zoomed.borrow_mut() = hidden;
+    }
+
+    fn unzoom(&self, ws: &Ws) {
+        let hidden: Vec<Widget> = ws.zoomed.borrow_mut().drain(..).collect();
+        for w in hidden {
+            w.set_visible(true);
+        }
+        for p in ws.panes.borrow().iter() {
+            p.set_zoomed(false);
+        }
+    }
+
+    fn reorder_to(self: &Rc<Self>, id: &str, to: usize) {
+        let selected = self.selected().map(|w| w.id.clone());
+        let ws = {
+            let mut wss = self.wss.borrow_mut();
+            let Some(from) = wss.iter().position(|w| w.id == id) else { return };
+            let to = to.min(wss.len() - 1);
+            if from == to {
+                return;
+            }
+            let ws = wss.remove(from);
+            wss.insert(to, ws.clone());
+            ws
+        };
+        let to = self.wss.borrow().iter().position(|w| w.id == ws.id).unwrap_or(0);
+        self.list.remove(&ws.row);
+        self.list.insert(&ws.row, to as i32);
+        if selected.as_deref() == Some(ws.id.as_str()) {
+            self.list.select_row(Some(&ws.row));
+        }
+        self.renumber();
+    }
+
+    fn move_workspace(self: &Rc<Self>, delta: isize) {
+        let Some(ws) = self.selected() else { return };
+        let len = self.wss.borrow().len() as isize;
+        let from = self.wss.borrow().iter().position(|w| w.id == ws.id).unwrap_or(0) as isize;
+        let to = (from + delta).clamp(0, len - 1);
+        self.reorder_to(&ws.id, to as usize);
+    }
+
+    fn drop_index(&self, y: f64) -> usize {
+        let wss = self.wss.borrow();
+        for (i, ws) in wss.iter().enumerate() {
+            if let Some(r) = ws.row.compute_bounds(&self.list) {
+                if y < (r.y() + r.height() / 2.0) as f64 {
+                    return i;
+                }
+            }
+        }
+        wss.len()
+    }
+
+    fn clear_drop_marks(&self) {
+        for ws in self.wss.borrow().iter() {
+            ws.row.remove_css_class("drop-before");
+            ws.row.remove_css_class("drop-after");
+        }
+    }
+
+    fn show_drop_mark(&self, y: f64) {
+        self.clear_drop_marks();
+        let i = self.drop_index(y);
+        let wss = self.wss.borrow();
+        if i < wss.len() {
+            wss[i].row.add_css_class("drop-before");
+        } else if let Some(last) = wss.last() {
+            last.row.add_css_class("drop-after");
         }
     }
 
@@ -870,6 +1118,7 @@ fn build_ui(app: &Application) {
             let th = config::resolve_theme(cfg);
             provider.load_from_data(&config::remap_css(CSS, th.bg, th.fg));
             terminal::apply_config(cfg);
+            keymap::rebuild(&cfg.keys);
         };
         apply(&config::current());
         config::subscribe(apply);
@@ -996,6 +1245,29 @@ fn build_ui(app: &Application) {
     });
 
     {
+        let dt = gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+        let st = state.clone();
+        dt.connect_motion(move |_, _, y| {
+            st.show_drop_mark(y);
+            gdk::DragAction::MOVE
+        });
+        let st = state.clone();
+        dt.connect_leave(move |_| st.clear_drop_marks());
+        let st = state.clone();
+        dt.connect_drop(move |_, _, _, y| {
+            st.clear_drop_marks();
+            let Some(id) = DRAG_WS.with(|d| d.borrow().clone()) else { return false };
+            let Some(from) = st.wss.borrow().iter().position(|w| w.id == id) else { return false };
+            let mut to = st.drop_index(y);
+            if to > from {
+                to -= 1;
+            }
+            st.reorder_to(&id, to);
+            true
+        });
+        list.add_controller(dt);
+    }
+    {
         let st = state.clone();
         list.connect_row_selected(move |_, row| {
             if let Some(row) = row {
@@ -1028,82 +1300,12 @@ fn build_ui(app: &Application) {
         let st = state.clone();
         let keys = EventControllerKey::new();
         keys.set_propagation_phase(PropagationPhase::Capture);
-        keys.connect_key_pressed(move |_, key, _, mods| {
-            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
-            let len = st.wss.borrow().len();
-            if ctrl && !shift && !alt && key == gdk::Key::comma {
-                settings::open(&st.window);
-                return Propagation::Stop;
+        keys.connect_key_pressed(move |_, key, _, mods| match keymap::lookup(key, mods) {
+            Some(action) => {
+                st.run_action(action);
+                Propagation::Stop
             }
-            if ctrl && shift {
-                match key {
-                    gdk::Key::N | gdk::Key::n => {
-                        st.add_workspace();
-                        return Propagation::Stop;
-                    }
-                    gdk::Key::T | gdk::Key::t => {
-                        if let Some(p) = st.focused_pane() {
-                            p.add_tab();
-                        }
-                        return Propagation::Stop;
-                    }
-                    gdk::Key::W | gdk::Key::w => {
-                        if let Some(p) = st.focused_pane() {
-                            p.close_active_tab();
-                        }
-                        return Propagation::Stop;
-                    }
-                    gdk::Key::ISO_Left_Tab => {
-                        if let Some(p) = st.focused_pane() {
-                            p.cycle(-1);
-                        }
-                        return Propagation::Stop;
-                    }
-                    gdk::Key::D | gdk::Key::d | gdk::Key::E | gdk::Key::e => {
-                        let o = if matches!(key, gdk::Key::D | gdk::Key::d) { Orientation::Horizontal } else { Orientation::Vertical };
-                        if let (Some(ws), Some(p)) = (st.selected(), st.focused_pane()) {
-                            st.split(&ws, &p, o);
-                        }
-                        return Propagation::Stop;
-                    }
-                    gdk::Key::B | gdk::Key::b => {
-                        st.sidebar.set_visible(!st.sidebar.is_visible());
-                        return Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-            if ctrl && !shift && !alt && key == gdk::Key::Tab {
-                if let Some(p) = st.focused_pane() {
-                    p.cycle(1);
-                    return Propagation::Stop;
-                }
-            }
-            if ctrl && !shift && !alt && len > 0 {
-                let cur = st.list.selected_row().map(|r| r.index() as usize).unwrap_or(0);
-                match key {
-                    gdk::Key::Page_Down => {
-                        st.select((cur + 1) % len);
-                        return Propagation::Stop;
-                    }
-                    gdk::Key::Page_Up => {
-                        st.select((cur + len - 1) % len);
-                        return Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-            if alt && !ctrl && !shift {
-                if let Some(d) = key.to_unicode().and_then(|c| c.to_digit(10)) {
-                    if d >= 1 && (d as usize) <= len {
-                        st.select(d as usize - 1);
-                        return Propagation::Stop;
-                    }
-                }
-            }
-            Propagation::Proceed
+            None => Propagation::Proceed,
         });
         window.add_controller(keys);
     }
