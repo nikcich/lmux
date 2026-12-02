@@ -686,6 +686,15 @@ impl TermHandle {
         self.area.queue_draw();
     }
 
+    /// Types `text` into the terminal as if it were typed, then presses Enter if asked.
+    pub fn send_text(&self, text: &str, enter: bool) {
+        let mut s = self.state.borrow_mut();
+        s.send(text.as_bytes());
+        if enter {
+            s.send(b"\r");
+        }
+    }
+
     pub fn kill(&self) {
         let _ = self.state.borrow_mut().killer.kill();
     }

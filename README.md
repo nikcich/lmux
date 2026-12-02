@@ -88,13 +88,26 @@ Notifications come from:
 lmux notify --title "Deploy" "Finished in 41s"
 ```
 
-For **Claude Code**, add hooks to `~/.claude/settings.json` so each session reports back to its own pane:
+**Claude Code and Codex** work with no setup: lmux puts small `claude` and `codex` wrappers first on `PATH` in its
+terminals, and they start the real program with lmux's hooks injected (merged with your own settings; nothing on disk
+changes, and outside lmux they do nothing). You get the notification when it finishes or needs you, and the workspace
+card shows a live "● Claude working" / "● Claude needs you" line. Turn the wrappers off with `agent_hooks = false` in
+`[notifications]` or `LMUX_AGENT_HOOKS_DISABLED=1`. Codex's `notify` setting is replaced for the session unless your
+`~/.codex/config.toml` already sets one; Codex only reports when a turn finishes, so it has no "working" line. The
+wrappers cannot help if your shell startup reorders `PATH` so a different binary wins, or if you launch by full path. In
+that case write the Claude hooks into `~/.claude/settings.json` once (turn the wrappers off to avoid double alerts):
+
+```sh
+lmux setup claude
+```
+
+Or add a subset by hand:
 
 ```json
 {
   "hooks": {
-    "Notification": [{ "hooks": [{ "type": "command", "command": "lmux notify --title 'Claude Code' --body 'Needs your attention'" }] }],
-    "Stop":         [{ "hooks": [{ "type": "command", "command": "lmux notify --title 'Claude Code' --body 'Finished'" }] }]
+    "Notification": [{ "hooks": [{ "type": "command", "command": "lmux notify --title 'Claude Code' --body 'Needs your attention' || true" }] }],
+    "Stop":         [{ "hooks": [{ "type": "command", "command": "lmux notify --title 'Claude Code' --body 'Finished' || true" }] }]
   }
 }
 ```
@@ -105,3 +118,22 @@ Any other agent or script that can run a command works the same way. Each termin
 ## Status
 
 Not yet implemented: inline images (kitty graphics/sixel), kitty keyboard protocol.
+
+## Scripting
+
+Everything above runs over a local socket, and `lmux` is its command line. Inside an lmux terminal each command acts on
+that terminal; add `--tab ID` to target another (ids come from `lmux list`).
+
+```sh
+lmux list [--json]                      # workspaces, tabs, directories, agent status
+lmux new-workspace --name api --cwd ~/code/api   # prints the new tab's id
+lmux split right|down                   # prints the new tab's id
+lmux new-tab
+lmux send --tab 7 "cargo test"          # types it and presses Enter (--no-enter to just type)
+lmux status working --agent MyAgent     # working | waiting | idle | clear: the workspace card line
+lmux focus 7
+lmux close 7
+```
+
+An agent can use these to spin up a workspace per task and drive it. `lmux status` is also how your own tools can show
+progress on the card.

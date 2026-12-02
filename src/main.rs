@@ -13,10 +13,12 @@ mod procinfo;
 mod notes;
 mod pane;
 mod session;
+mod setup;
 mod sound;
 mod settings;
 mod term;
 mod terminal;
+mod update;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -82,6 +84,8 @@ row:hover .wshint { opacity: 0; }
 row:selected .wsclose { color: #ffffff; }
 .wsclose:hover { opacity: 1; background: rgba(255, 255, 255, 0.16); }
 .newws { margin: 4px 8px 10px 8px; padding: 8px 12px; border-radius: 10px; background: transparent; color: #8d8d83; border: 1px dashed #2a2a2c; box-shadow: none; font-weight: 500; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
+.updatebtn { margin: 0 8px 4px 8px; padding: 6px 12px; border-radius: 10px; background: #0a84ff; color: #fff; border: none; box-shadow: none; font-weight: 500; }
+.updatebtn:hover { background: #3d8bf0; }
 .newws:hover { background: #1d1d1f; color: #ececec; border-color: #3b3b3d; }
 
 .ribbon.c0 { background: #4aa3ff; }
@@ -126,6 +130,10 @@ row:selected .wsclose { color: #ffffff; }
 .zoombadge { font-size: 10px; font-weight: 700; letter-spacing: 0.6px; color: #0a84ff; background: rgba(10, 132, 255, 0.14); border-radius: 6px; padding: 2px 7px; margin: 0 6px; }
 .pane.zoomed .panebar { box-shadow: inset 0 -2px 0 rgba(10, 132, 255, 0.55); }
 .kbd { font-family: monospace; font-size: 12px; color: #c8c8be; background: #222224; border-radius: 6px; padding: 3px 9px; }
+.wsstate { font-size: 12px; font-weight: 500; }
+.wsstate.working { color: #ffd60a; }
+.wsstate.waiting { color: #ff9f0a; }
+row:selected .ws .wsstate { color: rgba(255, 255, 255, 0.95); }
 .wsnote { font-size: 12px; font-weight: 500; color: #c8c8be; }
 row:selected .ws .wsnote { color: rgba(255, 255, 255, 0.9); }
 .wsbadge { background: #0a84ff; color: #ffffff; border-radius: 9px; min-width: 18px; padding: 1px 6px; font-size: 11px; font-weight: 700; }
@@ -232,6 +240,7 @@ struct Ws {
     hint: Label,
     badge: Label,
     note_line: Label,
+    state: Label,
     ribbon: GBox,
     custom_title: RefCell<Option<String>>,
     color: Cell<Option<usize>>,
@@ -253,6 +262,8 @@ struct App {
     quit_ok: Cell<bool>,
     last_saved: RefCell<String>,
     notes: RefCell<notes::Store>,
+    /// Agent activity per tab id: (state, agent name), set by `lmux status`.
+    statuses: RefCell<std::collections::HashMap<u64, (String, String)>>,
     gapp: Application,
     bell_badge: Label,
 }
@@ -326,6 +337,10 @@ impl App {
     }
 
     fn add_workspace_with(self: &Rc<Self>, layout: Option<&session::Node>) -> Rc<Ws> {
+        self.add_workspace_in(layout, None)
+    }
+
+    fn add_workspace_in(self: &Rc<Self>, layout: Option<&session::Node>, cwd: Option<String>) -> Rc<Ws> {
         let n = self.next.get();
         self.next.set(n + 1);
         let id = format!("ws{n}");
@@ -363,7 +378,13 @@ impl App {
         note_line.set_xalign(0.0);
         note_line.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         note_line.set_visible(false);
+        let state = Label::new(None);
+        state.add_css_class("wsstate");
+        state.set_xalign(0.0);
+        state.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        state.set_visible(false);
         text.append(&title);
+        text.append(&state);
         text.append(&note_line);
         text.append(&meta);
         text.append(&path);
@@ -423,6 +444,7 @@ impl App {
             hint,
             badge,
             note_line,
+            state,
             ribbon,
             custom_title: RefCell::new(None),
             color: Cell::new(None),
@@ -489,7 +511,7 @@ impl App {
             }
             None => {
                 let pane = self.new_pane(&ws);
-                pane.add_tab();
+                pane.add_tab_cwd(None, cwd);
                 holder.append(&pane.root);
             }
         }
@@ -1075,6 +1097,156 @@ impl App {
         }
     }
 
+    /// Re-derives each workspace card's agent line from the per-tab statuses. A workspace shows its most urgent
+    /// one: waiting on you beats working; idle shows nothing.
+    fn refresh_status(self: &Rc<Self>) {
+        let live: std::collections::HashSet<u64> = self
+            .wss
+            .borrow()
+            .iter()
+            .flat_map(|w| w.panes.borrow().iter().flat_map(|p| p.tabs.borrow().iter().map(|t| t.id).collect::<Vec<_>>()).collect::<Vec<_>>())
+            .collect();
+        self.statuses.borrow_mut().retain(|id, _| live.contains(id));
+        let statuses = self.statuses.borrow();
+        for ws in self.wss.borrow().iter() {
+            let mut best: Option<(u8, String, String)> = None;
+            for p in ws.panes.borrow().iter() {
+                for t in p.tabs.borrow().iter() {
+                    let Some((state, agent)) = statuses.get(&t.id) else { continue };
+                    let rank = match state.as_str() {
+                        "waiting" => 2,
+                        "working" => 1,
+                        _ => continue,
+                    };
+                    if best.as_ref().map_or(true, |b| rank > b.0) {
+                        best = Some((rank, state.clone(), agent.clone()));
+                    }
+                }
+            }
+            ws.state.remove_css_class("working");
+            ws.state.remove_css_class("waiting");
+            match best {
+                Some((_, state, agent)) => {
+                    let who = if agent.is_empty() { "Agent" } else { agent.as_str() };
+                    let what = if state == "waiting" { "needs you" } else { "working" };
+                    ws.state.set_text(&format!("● {who} {what}"));
+                    ws.state.add_css_class(&state);
+                    ws.state.set_visible(true);
+                }
+                None => ws.state.set_visible(false),
+            }
+        }
+    }
+
+    fn resolve(&self, tab: Option<u64>) -> Result<(Rc<Ws>, Rc<Pane>, Rc<pane::Tab>), String> {
+        match tab {
+            Some(id) => {
+                let (t, p) = pane::lookup(id).ok_or_else(|| format!("no tab {id} (see `lmux list`)"))?;
+                let ws = self.ws_for_tab(id).ok_or_else(|| format!("tab {id} is not in a workspace"))?;
+                Ok((ws, p, t))
+            }
+            None => {
+                let (ws, p) = self.target_pane().ok_or("no active terminal")?;
+                let t = p.active_tab().ok_or("no active terminal")?;
+                Ok((ws, p, t))
+            }
+        }
+    }
+
+    fn list_json(&self) -> serde_json::Value {
+        let selected = self.selected().map(|w| w.id.clone());
+        let statuses = self.statuses.borrow();
+        let mut out = Vec::new();
+        for ws in self.wss.borrow().iter() {
+            let mut tabs = Vec::new();
+            for p in ws.panes.borrow().iter() {
+                let active = p.active_tab().map(|t| t.id);
+                for t in p.tabs.borrow().iter() {
+                    tabs.push(serde_json::json!({
+                        "id": t.id,
+                        "title": t.display_title(),
+                        "cwd": t.term.cwd().unwrap_or_default(),
+                        "active": active == Some(t.id),
+                        "status": statuses.get(&t.id).map(|s| s.0.clone()).unwrap_or_default(),
+                    }));
+                }
+            }
+            out.push(serde_json::json!({
+                "id": ws.id,
+                "name": ws.title.text().to_string(),
+                "selected": selected.as_deref() == Some(ws.id.as_str()),
+                "tabs": tabs,
+            }));
+        }
+        serde_json::Value::Array(out)
+    }
+
+    /// Runs one request from the socket on the UI thread.
+    fn handle_request(self: &Rc<Self>, req: ipc::Request) -> Result<serde_json::Value, String> {
+        use ipc::Request::*;
+        let tab_json = |t: &pane::Tab| serde_json::json!({ "tab": t.id });
+        match req {
+            Ping => Ok(serde_json::Value::Null),
+            Notify { tab, title, body } => {
+                self.add_note(tab, &title, &body, true);
+                Ok(serde_json::Value::Null)
+            }
+            Status { tab, state, agent } => {
+                let (_, _, t) = self.resolve(tab)?;
+                if state == "clear" {
+                    self.statuses.borrow_mut().remove(&t.id);
+                } else {
+                    self.statuses.borrow_mut().insert(t.id, (state, agent));
+                }
+                self.refresh_status();
+                Ok(serde_json::Value::Null)
+            }
+            List => Ok(self.list_json()),
+            NewWorkspace { name, cwd } => {
+                let ws = self.add_workspace_in(None, cwd.filter(|c| !c.is_empty()));
+                if let Some(n) = name.filter(|n| !n.is_empty()) {
+                    *ws.custom_title.borrow_mut() = Some(n);
+                }
+                self.refresh_meta();
+                let t = self.active_pane(&ws).and_then(|p| p.active_tab()).ok_or("workspace has no terminal")?;
+                Ok(tab_json(&t))
+            }
+            NewTab { tab } => {
+                let (_, p, _) = self.resolve(tab)?;
+                Ok(tab_json(&p.add_tab()))
+            }
+            Split { tab, dir } => {
+                let orient = match dir.as_str() {
+                    "right" => Orientation::Horizontal,
+                    "down" => Orientation::Vertical,
+                    _ => return Err("direction must be right or down".into()),
+                };
+                let (ws, p, _) = self.resolve(tab)?;
+                self.split(&ws, &p, orient);
+                let t = ws.panes.borrow().last().and_then(|p| p.active_tab()).ok_or("split failed")?;
+                Ok(tab_json(&t))
+            }
+            Send { tab, text, enter } => {
+                let (_, _, t) = self.resolve(tab)?;
+                t.term.send_text(&text, enter);
+                Ok(serde_json::Value::Null)
+            }
+            Focus { tab } => {
+                self.resolve(Some(tab))?;
+                self.jump_to_tab(tab);
+                self.window.present();
+                Ok(serde_json::Value::Null)
+            }
+            Close { tab } => {
+                let (_, p, _) = self.resolve(Some(tab))?;
+                p.remove_tab(tab);
+                self.refresh_notifications();
+                self.refresh_status();
+                Ok(serde_json::Value::Null)
+            }
+        }
+    }
+
     fn refresh_notifications(self: &Rc<Self>) {
         let live: std::collections::HashSet<u64> = self
             .wss
@@ -1543,8 +1715,14 @@ fn build_ui(app: &Application) {
     new_inner.append(&new_label);
     new_ws.set_child(Some(&new_inner));
 
+    let update_btn = gtk4::Button::with_label("Update available");
+    update_btn.add_css_class("updatebtn");
+    update_btn.set_focus_on_click(false);
+    update_btn.set_visible(false);
+
     sidebar.append(&side_head);
     sidebar.append(&scroller);
+    sidebar.append(&update_btn);
     sidebar.append(&new_ws);
 
     let stack = Stack::new();
@@ -1567,6 +1745,7 @@ fn build_ui(app: &Application) {
         quit_ok: Cell::new(false),
         last_saved: RefCell::new(String::new()),
         notes: RefCell::new(notes::Store::default()),
+        statuses: RefCell::new(std::collections::HashMap::new()),
         gapp: app.clone(),
         bell_badge: bell_badge.clone(),
     });
@@ -1686,30 +1865,60 @@ fn build_ui(app: &Application) {
         app.add_action(&act);
     }
     {
-        let (tx, rx) = async_channel::unbounded::<ipc::Request>();
+        let (tx, rx) = async_channel::unbounded::<(ipc::Request, std::sync::mpsc::Sender<Result<serde_json::Value, String>>)>();
         let path = ipc::socket_path();
         match ipc::bind(&path) {
             Ok(listener) => {
                 let mut env = vec![("LMUX_SOCKET".to_string(), path.to_string_lossy().into_owned())];
                 let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_string_lossy().into_owned()));
-                if let Some(p) = exe_dir.and_then(|d| ipc::child_path(&d, &std::env::var("PATH").unwrap_or_default())) {
-                    env.push(("PATH".to_string(), p));
+                let mut child_path = std::env::var("PATH").unwrap_or_default();
+                if let Some(p) = exe_dir.and_then(|d| ipc::child_path(&d, &child_path)) {
+                    child_path = p;
+                }
+                // A `claude` wrapper first on PATH makes Claude Code report back to its pane with no setup.
+                if config::current().notifications.agent_hooks {
+                    if let Some(dir) = path.parent().and_then(|d| setup::install_shim(&d.join("shim"))) {
+                        child_path = format!("{}:{child_path}", dir.display());
+                    }
+                }
+                if child_path != std::env::var("PATH").unwrap_or_default() {
+                    env.push(("PATH".to_string(), child_path));
                 }
                 terminal::set_child_env(env);
-                ipc::serve(listener, move |r| {
-                    let _ = tx.send_blocking(r);
+                ipc::serve_reply(listener, move |r| {
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    tx.send_blocking((r, rtx)).map_err(|_| "lmux is shutting down".to_string())?;
+                    rrx.recv_timeout(Duration::from_secs(5)).map_err(|_| "lmux did not answer in time".to_string())?
                 });
                 let st = state.clone();
                 glib::spawn_future_local(async move {
-                    while let Ok(req) = rx.recv().await {
-                        if let ipc::Request::Notify { tab, title, body } = req {
-                            st.add_note(tab, &title, &body, true);
-                        }
+                    while let Ok((req, reply)) = rx.recv().await {
+                        let _ = reply.send(st.handle_request(req));
                     }
                 });
             }
             Err(e) => eprintln!("lmux: notification socket unavailable: {e}"),
         }
+    }
+
+    if config::current().window.check_updates {
+        let (tx, rx) = async_channel::bounded::<update::Release>(1);
+        std::thread::spawn(move || {
+            if let Some(r) = update::check() {
+                let _ = tx.send_blocking(r);
+            }
+        });
+        glib::spawn_future_local(async move {
+            if let Ok(r) = rx.recv().await {
+                update_btn.set_label(&format!("Update available: {}", r.tag));
+                update_btn.set_tooltip_text(Some(&format!("Open the {} release page (current: {})", r.tag, update::CURRENT)));
+                let url = r.url.clone();
+                update_btn.connect_clicked(move |_| {
+                    update::open(&url);
+                });
+                update_btn.set_visible(true);
+            }
+        });
     }
 
     match saved {
@@ -1742,7 +1951,9 @@ fn main() -> glib::ExitCode {
     if let Some(code) = ipc::try_run_cli(&args) {
         return glib::ExitCode::from(code);
     }
-    let app = Application::builder().application_id("dev.lmux.app").build();
+    // LMUX_APP_ID lets a second copy (e.g. a dev build) run beside an installed one instead of handing off to it.
+    let id = std::env::var("LMUX_APP_ID").ok().filter(|v| gtk4::gio::Application::id_is_valid(v));
+    let app = Application::builder().application_id(id.as_deref().unwrap_or("dev.lmux.app")).build();
     app.connect_activate(build_ui);
     app.run()
 }
