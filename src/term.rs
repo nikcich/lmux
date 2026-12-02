@@ -191,7 +191,12 @@ impl Term {
     pub fn new(cols: u16, rows: u16) -> Term {
         let raw = unsafe { lt_new(cols, rows) };
         assert!(!raw.is_null(), "failed to create ghostty terminal");
-        Term { raw }
+        let mut t = Term { raw };
+        // libghostty-vt disables clearing the old prompt on resize until a shell opts in with
+        // `OSC 133;A;redraw=1`, but most shells (zsh, Powerlevel10k, ...) only send plain `133;A`. Opt in
+        // up front, then return to "command output" so no prompt state leaks into the first real line.
+        t.write(b"\x1b]133;A;redraw=1\x07\x1b]133;C\x07");
+        t
     }
 
     pub fn write(&mut self, data: &[u8]) {
@@ -585,5 +590,45 @@ mod theme_tests {
         assert_eq!(t.take_notification(), Some(("".into(), "Build finished".into())));
         assert_eq!(t.take_notification(), Some(("Claude Code".into(), "Waiting for input".into())));
         assert_eq!(t.take_notification(), None);
+    }
+}
+
+#[cfg(test)]
+mod prompt_redraw_tests {
+    use super::*;
+
+    fn rows(t: &mut Term, cols: i32, n: i32) -> Vec<String> {
+        let mut cells = vec![LCell::default(); (cols * n) as usize];
+        t.snapshot(&mut cells, cols, n).unwrap();
+        (0..n)
+            .map(|y| {
+                (0..cols)
+                    .map(|x| char::from_u32(cells[(y * cols + x) as usize].cp).filter(|c| *c != '\0').unwrap_or(' '))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resize_clears_prompt_marked_with_plain_osc133() {
+        let mut t = Term::new(40, 5);
+        t.resize(40, 5, 8, 16);
+        t.write(b"out\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        t.resize(30, 5, 8, 16);
+        let r = rows(&mut t, 30, 5);
+        assert_eq!(r[0], "out");
+        assert_eq!(r[1], "", "prompt should be cleared for the shell to redraw: {r:?}");
+    }
+
+    #[test]
+    fn resize_keeps_command_output() {
+        let mut t = Term::new(40, 5);
+        t.resize(40, 5, 8, 16);
+        t.write(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07file1\r\nfile2");
+        t.resize(30, 5, 8, 16);
+        let r = rows(&mut t, 30, 5);
+        assert_eq!(&r[1..3], ["file1", "file2"], "{r:?}");
     }
 }
