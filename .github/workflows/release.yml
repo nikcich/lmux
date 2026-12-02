@@ -6,17 +6,14 @@ on:
       - "rel-*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  version:
     runs-on: ubuntu-24.04
-
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-
       - name: Extract version from branch
         id: version
         run: |
@@ -28,10 +25,17 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Release version: $VERSION"
 
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
       - name: Sync version
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          perl -0pi -e 's/^version = .*/version = "${{ needs.version.outputs.version }}"/m' Cargo.toml
           grep -m1 '^version' Cargo.toml
 
       - uses: ./.github/actions/setup
@@ -43,13 +47,128 @@ jobs:
         run: cargo build --release
 
       - name: Package
-        run: ./packaging/package.sh "${{ steps.version.outputs.version }}" x86_64
+        run: ./packaging/package.sh "${{ needs.version.outputs.version }}" x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Sync version
+        run: |
+          perl -0pi -e 's/^version = .*/version = "${{ needs.version.outputs.version }}"/m' Cargo.toml
+          grep -m1 '^version' Cargo.toml
+
+      - uses: ./.github/actions/setup
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Install dylibbundler
+        run: brew install dylibbundler
+
+      # Optional: with a Developer ID certificate in the repo secrets the app is properly signed (and notarized
+      # below); without one it is ad-hoc signed and users approve it once via right-click > Open.
+      - name: Import signing certificate
+        id: cert
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE_P12" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "No Developer ID certificate configured; the app will be ad-hoc signed."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        env:
+          MACOS_SIGN_IDENTITY: ${{ steps.cert.outputs.signed == 'true' && secrets.APPLE_SIGNING_IDENTITY || '-' }}
+        run: ./packaging/package-macos.sh "${{ needs.version.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Notarize
+        if: steps.cert.outputs.signed == 'true' && env.APPLE_ID != ''
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          DMG="dist/lmux-${{ needs.version.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$DMG"
+
+      - name: Smoke test the bundle
+        run: |
+          # The bundled binary must load without Homebrew's libraries: `lmux notify` with no text exits 1 by design,
+          # whereas a missing library kills the process (dyld, exit 134).
+          set +e
+          env -i PATH=/usr/bin:/bin dist/lmux.app/Contents/MacOS/lmux notify
+          rc=$?
+          [ "$rc" -eq 1 ] || { echo "unexpected exit code $rc" >&2; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum ./*.tar.gz ./*.deb ./*.dmg > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v${{ steps.version.outputs.version }}"
-          name: "v${{ steps.version.outputs.version }}"
+          tag_name: "v${{ needs.version.outputs.version }}"
+          name: "v${{ needs.version.outputs.version }}"
           draft: false
           prerelease: false
           generate_release_notes: true
@@ -57,16 +176,19 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.dmg
             dist/SHA256SUMS
           body: |
             ## Install
 
+            **macOS (13 or newer):** open `lmux-${{ needs.version.outputs.version }}-macos-arm64.dmg` (Apple Silicon) or `lmux-${{ needs.version.outputs.version }}-macos-x86_64.dmg` (Intel) and drag lmux to Applications. GTK is bundled; nothing else to install. If macOS says the app can't be verified, right-click lmux in Applications, choose Open, and confirm once (or run `xattr -dr com.apple.quarantine /Applications/lmux.app`).
+
             **Debian / Ubuntu (24.04 or newer, GTK 4.10+):**
 
             ```sh
-            sudo apt install ./lmux_${{ steps.version.outputs.version }}_amd64.deb
+            sudo apt install ./lmux_${{ needs.version.outputs.version }}_amd64.deb
             ```
 
-            **Any Linux with GTK 4.10+:** unpack `lmux-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz` and run `bin/lmux`.
+            **Any Linux with GTK 4.10+:** unpack `lmux-${{ needs.version.outputs.version }}-linux-x86_64.tar.gz` and run `bin/lmux`.
 
             Verify downloads against `SHA256SUMS`. Recommended fonts: Inter and JetBrains Mono (lmux falls back to system fonts).
