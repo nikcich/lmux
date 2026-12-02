@@ -626,18 +626,38 @@ impl Pane {
             });
             term.area.add_controller(click);
         }
+        if cfg!(target_os = "macos") {
+            // Ctrl+click is the trackpad's secondary click on macOS (except over a link, where it opens the link).
+            let click = GestureClick::new();
+            click.set_button(1);
+            click.connect_pressed(move |g, _, x, y| {
+                let mods = g.current_event_state();
+                if !mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                    return;
+                }
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                if let Some((t, p)) = lookup(id) {
+                    if (t.term.mouse_tracking() && !shift) || t.term.link_at_point(x, y) {
+                        return;
+                    }
+                    g.set_state(gtk4::EventSequenceState::Claimed);
+                    p.show_term_menu(id, x, y);
+                }
+            });
+            term.area.add_controller(click);
+        }
 
         let widget = GBox::new(Orientation::Horizontal, 6);
         widget.add_css_class("panetab");
-        let icon = icon_widget(Icon::Terminal, 14);
+        let icon = icon_widget(Icon::Terminal, 12);
         let label = Label::new(Some("Terminal"));
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        label.set_width_chars(14);
+        label.set_width_chars(8);
         label.set_max_width_chars(24);
         label.set_xalign(0.0);
         widget.set_hexpand(false);
         widget.set_halign(gtk4::Align::Start);
-        let close = icon_button(Icon::Close, 12, None);
+        let close = icon_button(Icon::Close, 10, None);
         close.add_css_class("tabclose");
         let dot = GBox::new(Orientation::Horizontal, 0);
         dot.add_css_class("tabdot");
@@ -652,6 +672,11 @@ impl Pane {
             let click = GestureClick::new();
             click.set_button(0);
             click.connect_pressed(move |g, _, x, y| match g.current_button() {
+                1 if cfg!(target_os = "macos") && g.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) => {
+                    if let Some((_, p)) = lookup(id) {
+                        p.show_tab_menu(id, x, y);
+                    }
+                }
                 1 => {
                     if let Some((_, p)) = lookup(id) {
                         p.select_tab(id);

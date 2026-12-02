@@ -199,7 +199,7 @@ pub fn builtin_theme(name: &str) -> Theme {
         "solarized-dark" => t("#002b36", "#839496", "#073642", Some("#93a1a1"), Some(["#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#eee8d5", "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#fdf6e3"])),
         "catppuccin-mocha" => t("#1e1e2e", "#cdd6f4", "#45475a", Some("#f5e0dc"), Some(["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de", "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8"])),
         "one-dark" => t("#282c34", "#abb2bf", "#3e4451", Some("#528bff"), Some(["#282c34", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf", "#5c6370", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#ffffff"])),
-        _ => t("#262622", "#d8d8cc", "#3d4a6b", None, None),
+        _ => t("#1e1e20", "#dcdcdc", "#3d4a6b", None, None),
     }
 }
 
@@ -235,8 +235,8 @@ pub fn palette256(th: &Theme) -> Option<[Rgb; 256]> {
     Some(out)
 }
 
-const BASE_BG: Rgb = [0x26, 0x26, 0x22];
-const BASE_FG: Rgb = [0xd8, 0xd8, 0xcc];
+const BASE_BG: Rgb = [0x1e, 0x1e, 0x20];
+const BASE_FG: Rgb = [0xdc, 0xdc, 0xdc];
 
 fn lum(c: Rgb) -> f64 {
     (c[0] as f64 + c[1] as f64 + c[2] as f64) / 3.0

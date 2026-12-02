@@ -37,6 +37,9 @@ pub fn pick_player(has_bin: &dyn Fn(&str) -> bool, file: Option<PathBuf>, volume
     let pct = volume_pct.min(100);
     if let Some(f) = file {
         let f = f.to_string_lossy().into_owned();
+        if has_bin("afplay") {
+            return Some(vec!["afplay".into(), "-v".into(), format!("{:.2}", pct as f64 / 100.0), f]);
+        }
         if has_bin("pw-play") {
             return Some(vec!["pw-play".into(), format!("--volume={:.2}", pct as f64 / 100.0), f]);
         }
@@ -93,13 +96,16 @@ mod tests {
     fn prefers_a_file_player_then_canberra_then_nothing_and_applies_volume() {
         let file = Some(PathBuf::from("/s/ding.wav"));
         let all = |_: &str| true;
-        assert_eq!(pick_player(&all, file.clone(), 80).unwrap(), vec!["pw-play".to_string(), "--volume=0.80".to_string(), "/s/ding.wav".to_string()]);
+        let linux = |b: &str| b != "afplay";
+        assert_eq!(pick_player(&linux, file.clone(), 80).unwrap(), vec!["pw-play".to_string(), "--volume=0.80".to_string(), "/s/ding.wav".to_string()]);
         let only_paplay = |b: &str| b == "paplay" || b == "canberra-gtk-play";
         assert_eq!(pick_player(&only_paplay, file.clone(), 50).unwrap(), vec!["paplay".to_string(), "--volume=32768".to_string(), "/s/ding.wav".to_string()]);
         let only_canberra = |b: &str| b == "canberra-gtk-play";
         assert_eq!(pick_player(&only_canberra, file.clone(), 100).unwrap()[0], "canberra-gtk-play");
         assert_eq!(pick_player(&all, None, 100).unwrap()[0], "canberra-gtk-play");
+        let mac = |b: &str| b == "afplay";
+        assert_eq!(pick_player(&mac, file.clone(), 25).unwrap(), vec!["afplay".to_string(), "-v".to_string(), "0.25".to_string(), "/s/ding.wav".to_string()]);
         assert!(pick_player(&|_: &str| false, file.clone(), 100).is_none());
-        assert_eq!(pick_player(&all, file, 400).unwrap()[1], "--volume=1.00");
+        assert_eq!(pick_player(&linux, file, 400).unwrap()[1], "--volume=1.00");
     }
 }

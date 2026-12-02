@@ -23,6 +23,15 @@ fn main() {
             .status()
             .expect("failed to run zig (install Zig 0.17.0 and put it on PATH)");
         assert!(status.success(), "zig build of libghostty-vt failed");
+        // Force static linking: ld64 prefers a dylib over the .a when both are in the search path.
+        if let Ok(rd) = std::fs::read_dir(out.join("lib")) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.contains(".dylib") || n.contains(".so") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         std::fs::write(&stamp, b"").expect("write cpu stamp");
     }
 
@@ -34,6 +43,10 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out.join("lib").display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // Room for dylibbundler to rewrite install names when packaging the .app.
+        println!("cargo:rustc-link-arg=-Wl,-headerpad_max_install_names");
+    }
     println!("cargo:rerun-if-env-changed=LMUX_ZIG_CPU");
     println!("cargo:rerun-if-changed=csrc/shim.c");
     println!("cargo:rerun-if-changed=build.rs");
