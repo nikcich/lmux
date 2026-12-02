@@ -16,6 +16,45 @@ pub enum Request {
         #[serde(default)]
         body: String,
     },
+    /// Agent activity for a tab: `working`, `waiting`, `idle` or `clear`.
+    Status {
+        #[serde(default)]
+        tab: Option<u64>,
+        state: String,
+        #[serde(default)]
+        agent: String,
+    },
+    /// Workspaces, panes and tabs as JSON.
+    List,
+    NewWorkspace {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    NewTab {
+        #[serde(default)]
+        tab: Option<u64>,
+    },
+    Split {
+        #[serde(default)]
+        tab: Option<u64>,
+        /// `right` or `down`
+        dir: String,
+    },
+    Send {
+        #[serde(default)]
+        tab: Option<u64>,
+        text: String,
+        #[serde(default)]
+        enter: bool,
+    },
+    Focus {
+        tab: u64,
+    },
+    Close {
+        tab: u64,
+    },
     Ping,
 }
 
@@ -24,6 +63,8 @@ struct Response {
     ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     error: String,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    data: serde_json::Value,
 }
 
 /// PATH for child terminals: puts the running app's directory first when it is not on PATH yet, so `lmux` typed
@@ -50,7 +91,7 @@ unsafe fn libc_uid() -> u32 {
     getuid()
 }
 
-fn handle(stream: UnixStream, on_request: &(dyn Fn(Request) + Send + Sync)) {
+fn handle(stream: UnixStream, on_request: &Handler) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -60,23 +101,34 @@ fn handle(stream: UnixStream, on_request: &(dyn Fn(Request) + Send + Sync)) {
         return;
     }
     let resp = match serde_json::from_str::<Request>(line.trim()) {
-        Ok(req) => {
-            on_request(req);
-            Response { ok: true, error: String::new() }
-        }
-        Err(e) => Response { ok: false, error: format!("bad request: {e}") },
+        Ok(req) => match on_request(req) {
+            Ok(data) => Response { ok: true, error: String::new(), data },
+            Err(error) => Response { ok: false, error, data: serde_json::Value::Null },
+        },
+        Err(e) => Response { ok: false, error: format!("bad request: {e}"), data: serde_json::Value::Null },
     };
     let mut stream = stream;
     let _ = writeln!(stream, "{}", serde_json::to_string(&resp).unwrap_or_default());
 }
 
-pub fn serve(listener: UnixListener, on_request: impl Fn(Request) + Send + Sync + 'static) {
-    let cb: std::sync::Arc<dyn Fn(Request) + Send + Sync> = std::sync::Arc::new(on_request);
+type Handler = dyn Fn(Request) -> Result<serde_json::Value, String> + Send + Sync;
+
+/// Like `serve`, but the handler answers each request with data or an error message.
+pub fn serve_reply(listener: UnixListener, on_request: impl Fn(Request) -> Result<serde_json::Value, String> + Send + Sync + 'static) {
+    let cb: std::sync::Arc<Handler> = std::sync::Arc::new(on_request);
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let cb = cb.clone();
             std::thread::spawn(move || handle(conn, &*cb));
         }
+    });
+}
+
+#[cfg(test)]
+pub fn serve(listener: UnixListener, on_request: impl Fn(Request) + Send + Sync + 'static) {
+    serve_reply(listener, move |r| {
+        on_request(r);
+        Ok(serde_json::Value::Null)
     });
 }
 
@@ -97,14 +149,19 @@ pub fn bind(path: &PathBuf) -> std::io::Result<UnixListener> {
 }
 
 pub fn send(path: &PathBuf, req: &Request) -> Result<(), String> {
+    request(path, req).map(|_| ())
+}
+
+/// Sends one request and returns the reply's data (null when the command has none).
+pub fn request(path: &PathBuf, req: &Request) -> Result<serde_json::Value, String> {
     let mut stream = UnixStream::connect(path).map_err(|e| format!("cannot reach lmux at {}: {e}", path.display()))?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(8)));
     writeln!(stream, "{}", serde_json::to_string(req).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).map_err(|e| e.to_string())?;
     let resp: Response = serde_json::from_str(line.trim()).map_err(|e| format!("bad reply: {e}"))?;
     if resp.ok {
-        Ok(())
+        Ok(resp.data)
     } else {
         Err(resp.error)
     }
@@ -118,13 +175,26 @@ Usage:
       --title TEXT           notification title (default: lmux)
       --body TEXT            notification text (or pass it as plain arguments)
       --tab ID               target tab (default: $LMUX_TAB_ID, the terminal you run this in)
+  lmux status STATE [--agent NAME] [--tab ID]
+                             show what an agent is doing in a tab: working, waiting, idle or clear
+  lmux list [--json]         workspaces and their tabs (ids, titles, directories, agent status)
+  lmux new-workspace [--name TEXT] [--cwd DIR]
+  lmux new-tab [--tab ID]    prints the new tab's id (as do new-workspace and split)
+  lmux split right|down [--tab ID]
+  lmux send [--tab ID] [--no-enter] TEXT...
+                             type TEXT into a tab and press Enter (unless --no-enter)
+  lmux focus TAB
+  lmux close TAB
+  lmux setup claude          add Claude Code hooks to ~/.claude/settings.json (lmux already injects them in its
+                             own terminals, so this is only for launching claude some other way)
   lmux version
 
-Inside an lmux terminal, `lmux notify` marks that terminal as needing attention. Agent hooks can call it, e.g.
+Inside an lmux terminal these act on the terminal you run them in. Agent hooks can call them, e.g.
   lmux notify --title \"Claude Code\" --body \"Needs your input\"
 ";
 
 pub fn try_run_cli(args: &[String]) -> Option<i32> {
+    let rest = &args[args.len().min(2)..];
     match args.get(1).map(String::as_str) {
         Some("version") | Some("--version") | Some("-V") => {
             println!("lmux {}", env!("CARGO_PKG_VERSION"));
@@ -134,9 +204,172 @@ pub fn try_run_cli(args: &[String]) -> Option<i32> {
             print!("{HELP}");
             Some(0)
         }
-        Some("notify") => Some(run_notify(&args[2..])),
+        Some("notify") => Some(run_notify(rest)),
+        Some("setup") => Some(crate::setup::run(rest)),
+        Some("status") => Some(run_status(rest)),
+        Some("hook") => Some(run_hook(rest)),
+        Some("list") => Some(run_list(rest)),
+        Some("new-workspace") => Some(run_new_workspace(rest)),
+        Some("new-tab") => Some(run_with_tab("new-tab", rest, |tab| Request::NewTab { tab })),
+        Some("split") => Some(run_split(rest)),
+        Some("send") => Some(run_send(rest)),
+        Some("focus") => Some(run_required_tab("focus", rest, |tab| Request::Focus { tab })),
+        Some("close") => Some(run_required_tab("close", rest, |tab| Request::Close { tab })),
         _ => None,
     }
+}
+
+fn env_tab() -> Option<u64> {
+    std::env::var("LMUX_TAB_ID").ok().and_then(|v| v.parse().ok())
+}
+
+fn socket() -> PathBuf {
+    std::env::var_os("LMUX_SOCKET").map(PathBuf::from).unwrap_or_else(socket_path)
+}
+
+/// Sends a request, prints a tab id (or nothing) on success, and maps failure to exit code 2.
+fn call(name: &str, req: &Request) -> i32 {
+    match request(&socket(), req) {
+        Ok(data) => {
+            if let Some(id) = data["tab"].as_u64() {
+                println!("{id}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("lmux {name}: {e}");
+            2
+        }
+    }
+}
+
+fn run_status(args: &[String]) -> i32 {
+    let (mut state, mut agent, mut tab) = (String::new(), String::new(), env_tab());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--agent" => agent = it.next().cloned().unwrap_or_default(),
+            "--tab" => tab = it.next().and_then(|v| v.parse().ok()),
+            other if state.is_empty() => state = other.to_string(),
+            _ => {}
+        }
+    }
+    if !["working", "waiting", "idle", "clear"].contains(&state.as_str()) {
+        eprintln!("usage: lmux status working|waiting|idle|clear [--agent NAME] [--tab ID]");
+        return 1;
+    }
+    call("status", &Request::Status { tab, state, agent })
+}
+
+/// Entry point for agents that report through their own callback mechanism. Codex runs
+/// `lmux hook codex '<json>'` when a turn completes.
+fn run_hook(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("codex") => {
+            let v: serde_json::Value = args.last().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+            if v["type"].as_str() != Some("agent-turn-complete") {
+                return 0;
+            }
+            let tab = env_tab();
+            let _ = request(&socket(), &Request::Status { tab, state: "idle".into(), agent: "Codex".into() });
+            call("hook", &Request::Notify { tab, title: "Codex".into(), body: "Finished".into() })
+        }
+        _ => {
+            eprintln!("usage: lmux hook codex JSON");
+            1
+        }
+    }
+}
+
+fn run_list(args: &[String]) -> i32 {
+    match request(&socket(), &Request::List) {
+        Ok(data) => {
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+                return 0;
+            }
+            for ws in data.as_array().into_iter().flatten() {
+                let mark = if ws["selected"].as_bool() == Some(true) { "*" } else { " " };
+                println!("{mark} {}  {}", ws["id"].as_str().unwrap_or(""), ws["name"].as_str().unwrap_or(""));
+                for t in ws["tabs"].as_array().into_iter().flatten() {
+                    let status = t["status"].as_str().filter(|s| !s.is_empty()).map(|s| format!("  [{s}]")).unwrap_or_default();
+                    println!(
+                        "    tab {:<4} {}  {}{status}",
+                        t["id"].as_u64().unwrap_or(0),
+                        t["title"].as_str().unwrap_or(""),
+                        t["cwd"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("lmux list: {e}");
+            2
+        }
+    }
+}
+
+fn run_new_workspace(args: &[String]) -> i32 {
+    let (mut name, mut cwd) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--name" => name = it.next().cloned(),
+            "--cwd" => cwd = it.next().cloned(),
+            _ => {}
+        }
+    }
+    call("new-workspace", &Request::NewWorkspace { name, cwd })
+}
+
+/// Commands whose only option is `--tab ID` (default: this terminal).
+fn run_with_tab(name: &str, args: &[String], make: impl Fn(Option<u64>) -> Request) -> i32 {
+    let mut tab = env_tab();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--tab" {
+            tab = it.next().and_then(|v| v.parse().ok());
+        }
+    }
+    call(name, &make(tab))
+}
+
+fn run_required_tab(name: &str, args: &[String], make: impl Fn(u64) -> Request) -> i32 {
+    match args.first().and_then(|a| a.parse().ok()) {
+        Some(tab) => call(name, &make(tab)),
+        None => {
+            eprintln!("usage: lmux {name} TAB_ID   (see `lmux list`)");
+            1
+        }
+    }
+}
+
+fn run_split(args: &[String]) -> i32 {
+    let dir = args.iter().find(|a| !a.starts_with("--") && a.parse::<u64>().is_err()).cloned().unwrap_or_default();
+    if dir != "right" && dir != "down" {
+        eprintln!("usage: lmux split right|down [--tab ID]");
+        return 1;
+    }
+    run_with_tab("split", args, |tab| Request::Split { tab, dir: dir.clone() })
+}
+
+fn run_send(args: &[String]) -> i32 {
+    let mut tab = env_tab();
+    let (mut enter, mut words) = (true, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--tab" => tab = it.next().and_then(|v| v.parse().ok()),
+            "--no-enter" => enter = false,
+            other => words.push(other.to_string()),
+        }
+    }
+    if words.is_empty() {
+        eprintln!("usage: lmux send [--tab ID] [--no-enter] TEXT...");
+        return 1;
+    }
+    call("send", &Request::Send { tab, text: words.join(" "), enter })
 }
 
 fn run_notify(args: &[String]) -> i32 {
@@ -182,6 +415,9 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// The CLI tests steer the client through environment variables, so they cannot run side by side.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn temp_sock(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lmux-ipc-{}-{name}", std::process::id()));
@@ -236,6 +472,7 @@ mod tests {
 
     #[test]
     fn the_notify_command_sends_the_right_request_using_the_environment() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = temp_sock("cli");
         let listener = bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -260,6 +497,56 @@ mod tests {
         assert_eq!(try_run_cli(&["lmux".to_string(), "notify".to_string()]), Some(1));
         std::env::set_var("LMUX_SOCKET", temp_sock("nobody-home"));
         assert_eq!(try_run_cli(&["lmux".to_string(), "notify".to_string(), "hi".to_string()]), Some(2));
+        std::env::remove_var("LMUX_SOCKET");
+        std::env::remove_var("LMUX_TAB_ID");
+    }
+
+    #[test]
+    fn scripting_commands_send_requests_and_print_replies() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_sock("script");
+        let listener = bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        serve_reply(listener, move |r| {
+            let _ = tx.lock().unwrap().send(r.clone());
+            match r {
+                Request::List => Ok(serde_json::json!([{"id": "ws0", "name": "w", "selected": true, "tabs": []}])),
+                Request::Split { .. } => Ok(serde_json::json!({"tab": 12})),
+                Request::Close { tab: 99 } => Err("no tab 99".into()),
+                _ => Ok(serde_json::Value::Null),
+            }
+        });
+        std::env::set_var("LMUX_SOCKET", &path);
+        std::env::set_var("LMUX_TAB_ID", "5");
+        let run = |a: &[&str]| try_run_cli(&std::iter::once("lmux").chain(a.iter().copied()).map(String::from).collect::<Vec<_>>());
+        let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert_eq!(run(&["status", "working", "--agent", "Claude"]), Some(0));
+        assert_eq!(next(), Request::Status { tab: Some(5), state: "working".into(), agent: "Claude".into() });
+        assert_eq!(run(&["status", "bogus"]), Some(1));
+        assert_eq!(run(&["split", "down"]), Some(0));
+        assert_eq!(next(), Request::Split { tab: Some(5), dir: "down".into() });
+        assert_eq!(run(&["split", "sideways"]), Some(1));
+        assert_eq!(run(&["send", "--tab", "3", "echo", "hi"]), Some(0));
+        assert_eq!(next(), Request::Send { tab: Some(3), text: "echo hi".into(), enter: true });
+        assert_eq!(run(&["send", "--no-enter", "ls"]), Some(0));
+        assert_eq!(next(), Request::Send { tab: Some(5), text: "ls".into(), enter: false });
+        assert_eq!(run(&["new-workspace", "--name", "x", "--cwd", "/tmp"]), Some(0));
+        assert_eq!(next(), Request::NewWorkspace { name: Some("x".into()), cwd: Some("/tmp".into()) });
+        assert_eq!(run(&["list"]), Some(0));
+        assert_eq!(next(), Request::List);
+        assert_eq!(run(&["focus", "4"]), Some(0));
+        assert_eq!(next(), Request::Focus { tab: 4 });
+        assert_eq!(run(&["focus"]), Some(1));
+        assert_eq!(run(&["close", "99"]), Some(2)); // the server's error becomes a failing exit code
+        let _ = next();
+        // Codex's callback: only a finished turn reports.
+        assert_eq!(run(&["hook", "codex", r#"{"type":"agent-turn-complete"}"#]), Some(0));
+        assert_eq!(next(), Request::Status { tab: Some(5), state: "idle".into(), agent: "Codex".into() });
+        assert_eq!(next(), Request::Notify { tab: Some(5), title: "Codex".into(), body: "Finished".into() });
+        assert_eq!(run(&["hook", "codex", r#"{"type":"something-else"}"#]), Some(0));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         std::env::remove_var("LMUX_SOCKET");
         std::env::remove_var("LMUX_TAB_ID");
     }

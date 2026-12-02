@@ -63,11 +63,12 @@ impl Default for UiCfg {
 pub struct WindowCfg {
     pub restore_session: bool,
     pub confirm_close: bool,
+    pub check_updates: bool,
 }
 
 impl Default for WindowCfg {
     fn default() -> Self {
-        Self { restore_session: true, confirm_close: true }
+        Self { restore_session: true, confirm_close: true, check_updates: true }
     }
 }
 
@@ -79,11 +80,12 @@ pub struct NotifyCfg {
     pub sound: bool,
     pub sound_volume: u32,
     pub bell_marks_unread: bool,
+    pub agent_hooks: bool,
 }
 
 impl Default for NotifyCfg {
     fn default() -> Self {
-        Self { desktop: true, ring: true, sound: true, sound_volume: 100, bell_marks_unread: true }
+        Self { desktop: true, ring: true, sound: true, sound_volume: 100, bell_marks_unread: true, agent_hooks: true }
     }
 }
 
@@ -141,6 +143,7 @@ font_scale = 100              # percent, 70-160
 [window]
 restore_session = true        # reopen your workspaces, tabs and splits
 confirm_close = true          # ask before closing busy workspaces or the last terminal
+check_updates = true          # look for a newer release on GitHub at startup (only shows a link; never installs)
 
 [notifications]
 desktop = true                # desktop notifications for terminal/agent alerts
@@ -148,6 +151,7 @@ ring = true                   # highlight panes that need attention
 sound = true                  # play a sound when a notification arrives unseen
 sound_volume = 100            # 0-100, relative to your system volume
 bell_marks_unread = true      # a terminal bell in an unfocused pane counts as unread
+agent_hooks = true            # `claude` and `codex` run in an lmux terminal report their status (working, needs you, done)
 
 [keys]
 # Override shortcuts, e.g. split_right = "ctrl+shift+d"
