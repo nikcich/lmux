@@ -8,6 +8,56 @@ pub struct TabState {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// An agent that was running in this tab, so it can be resumed after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentState>,
+    /// The foreground command line that was running (not an agent), offered back after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentState {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// What it was doing when lmux closed: `working`, `waiting` or `idle`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub state: String,
+}
+
+impl AgentState {
+    /// The shell command that picks the conversation back up. Without a session id, falls back to the most
+    /// recent conversation in the tab's directory.
+    pub fn resume_command(&self) -> Option<String> {
+        let id = self.session.as_deref().filter(|s| safe_token(s));
+        match (self.name.as_str(), id) {
+            ("Claude", Some(id)) => Some(format!("claude --resume {id}")),
+            ("Claude", None) => Some("claude --continue".into()),
+            ("Codex", Some(id)) => Some(format!("codex resume {id}")),
+            ("Codex", None) => Some("codex resume --last".into()),
+            _ => None,
+        }
+    }
+}
+
+/// Session ids come from outside lmux and end up typed into a shell, so only plain identifier characters pass.
+pub fn safe_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Quotes one argument for a POSIX shell unless it is plainly safe.
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c)) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+pub fn command_line(argv: &[String]) -> Option<String> {
+    let line = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+    (!line.is_empty() && line.len() <= 400 && !line.contains('\n')).then_some(line)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,7 +173,7 @@ mod tests {
     use super::*;
 
     fn pane(cwd: &str, title: Option<&str>) -> Node {
-        Node::Pane { tabs: vec![TabState { title: title.map(String::from), cwd: Some(cwd.into()) }], active: 0 }
+        Node::Pane { tabs: vec![TabState { title: title.map(String::from), cwd: Some(cwd.into()), agent: None, command: None }], active: 0 }
     }
 
     fn sample() -> Session {
@@ -141,7 +191,7 @@ mod tests {
                         horizontal: true,
                         ratio: 0.4,
                         a: Box::new(Node::Pane {
-                            tabs: vec![TabState { title: Some("logs".into()), cwd: Some("/var/log".into()) }, TabState { title: None, cwd: None }],
+                            tabs: vec![TabState { title: Some("logs".into()), cwd: Some("/var/log".into()), agent: Some(AgentState { name: "Claude".into(), session: Some("abc-123".into()), state: "waiting".into() }), command: None }, TabState { title: None, cwd: None, agent: None, command: Some("tail -f x.log".into()) }],
                             active: 1,
                         }),
                         b: Box::new(Node::Split { horizontal: false, ratio: 0.5, a: Box::new(pane("/x", None)), b: Box::new(pane("/y", Some("t"))) }),
@@ -179,6 +229,28 @@ mod tests {
                 assert!(matches!(**a, Node::Pane { active: 0, .. }));
             }
             _ => panic!("expected split"),
+        }
+    }
+
+    #[test]
+    fn resume_commands_and_quoting() {
+        let a = |n: &str, id: Option<&str>| AgentState { name: n.into(), session: id.map(String::from), state: String::new() };
+        assert_eq!(a("Claude", Some("1b2c-3d")).resume_command().as_deref(), Some("claude --resume 1b2c-3d"));
+        assert_eq!(a("Claude", None).resume_command().as_deref(), Some("claude --continue"));
+        assert_eq!(a("Codex", Some("019a")).resume_command().as_deref(), Some("codex resume 019a"));
+        assert_eq!(a("Codex", None).resume_command().as_deref(), Some("codex resume --last"));
+        assert_eq!(a("Claude", Some("x; rm -rf ~")).resume_command().as_deref(), Some("claude --continue"));
+        assert_eq!(a("Other", None).resume_command(), None);
+        assert_eq!(command_line(&["tail".into(), "-f".into(), "my file".into(), "it's".into()]).unwrap(), "tail -f 'my file' 'it'\\''s'");
+        assert_eq!(command_line(&[]), None);
+    }
+
+    #[test]
+    fn old_sessions_without_resume_fields_still_load() {
+        let s = parse(r#"{"workspaces":[{"layout":{"kind":"pane","tabs":[{"cwd":"/a"}]}}]}"#).unwrap();
+        match &s.workspaces[0].layout {
+            Node::Pane { tabs, .. } => assert!(tabs[0].agent.is_none() && tabs[0].command.is_none()),
+            _ => panic!(),
         }
     }
 }

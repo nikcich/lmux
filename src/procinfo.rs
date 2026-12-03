@@ -21,6 +21,28 @@ pub fn child_command(pid: u32) -> Option<String> {
     None
 }
 
+/// Full argv of the shell's foreground child (Linux only; elsewhere None).
+#[cfg(target_os = "linux")]
+pub fn child_argv(pid: u32) -> Option<Vec<String>> {
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten() {
+        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+        for child in children.split_whitespace() {
+            if let Ok(raw) = std::fs::read(format!("/proc/{child}/cmdline")) {
+                let argv: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                if !argv.is_empty() {
+                    return Some(argv);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn child_argv(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 pub fn cwd(pid: u32) -> Option<String> {
     use std::ffi::CStr;
@@ -80,6 +102,19 @@ mod tests {
         let want = std::env::current_dir().unwrap().canonicalize().unwrap();
         let got = super::cwd(std::process::id()).expect("cwd");
         assert_eq!(std::path::Path::new(&got).canonicalize().unwrap(), want);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_a_child_command_line() {
+        let mut c = {
+            let _guard = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::process::Command::new("sleep").arg("7").spawn().unwrap()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let got = super::child_argv(std::process::id());
+        let _ = c.kill();
+        assert_eq!(got, Some(vec!["sleep".to_string(), "7".to_string()]));
     }
 
     #[test]

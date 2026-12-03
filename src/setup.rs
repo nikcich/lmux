@@ -10,16 +10,17 @@ const MARK: &str = "lmux ";
 /// Every command ends in `|| true`: a hook exiting with status 2 would make Claude Code treat it as a blocking
 /// error (e.g. when run outside lmux, where there is no socket to talk to).
 fn status(state: &str) -> String {
-    format!("lmux status {state} --agent Claude || true")
+    format!("lmux status {state} --agent Claude --stdin || true")
 }
 
 fn alert(state: &str, body: &str) -> String {
-    format!("lmux status {state} --agent Claude; lmux notify --title \"Claude Code\" --body \"{body}\" || true")
+    format!("lmux status {state} --agent Claude --stdin; lmux notify --title \"Claude Code\" --body \"{body}\" || true")
 }
 
 /// Claude Code hook events and what each one tells lmux: working while it runs, waiting when it needs you.
 fn events() -> Vec<(&'static str, String)> {
     vec![
+        ("SessionStart", status("idle")),
         ("UserPromptSubmit", status("working")),
         ("PreToolUse", status("working")),
         ("Notification", alert("waiting", "Needs your attention")),
@@ -37,9 +38,19 @@ pub fn merge(settings: &mut Value) -> Result<bool, String> {
     for (event, cmd) in events() {
         let list = hooks.entry(event).or_insert_with(|| json!([]));
         let list = list.as_array_mut().ok_or_else(|| format!("hooks.{event} is not an array"))?;
-        let ours = list.iter().any(|g| {
-            g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.contains(MARK))))
-        });
+        let mut ours = false;
+        for g in list.iter_mut() {
+            let Some(hs) = g["hooks"].as_array_mut() else { continue };
+            for h in hs.iter_mut() {
+                if h["command"].as_str().is_some_and(|c| c.contains(MARK)) {
+                    ours = true;
+                    if h["command"].as_str() != Some(cmd.as_str()) {
+                        h["command"] = json!(cmd);
+                        changed = true;
+                    }
+                }
+            }
+        }
         if !ours {
             list.push(json!({ "hooks": [{ "type": "command", "command": cmd }] }));
             changed = true;
@@ -205,6 +216,17 @@ mod tests {
         assert_eq!(run(&[]), "hello\n");
         assert_eq!(run(&[("LMUX_SOCKET", "/x"), ("LMUX_AGENT_HOOKS_DISABLED", "1")]), "hello\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upgrades_older_lmux_hooks_in_place_and_reports_the_session() {
+        let mut s = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "lmux status idle --agent Claude; lmux notify --title x || true"}]}]}});
+        assert_eq!(merge(&mut s), Ok(true));
+        let stop = s["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert!(stop[0]["hooks"][0]["command"].as_str().unwrap().contains("--stdin"));
+        assert!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap().contains("--stdin"));
+        assert_eq!(merge(&mut s), Ok(false));
     }
 
     #[test]
