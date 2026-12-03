@@ -26,7 +26,11 @@ CAPTIONS = [
     ("act7-search", "Search the scrollback   Ctrl+Shift+F"),
     ("act8-zoom", "Zoom   Ctrl +   /   Ctrl −"),
     ("act9-select", "Double-click a word, triple-click a line, right-click to copy"),
-    ("act10-workspaces", "Color-coded workspaces   Alt+1…9 to jump"),
+    ("act10-panes", "Move focus   Ctrl+Alt+Arrows    Zoom a pane   Ctrl+Shift+Enter"),
+    ("act11-workspaces", "Color-coded workspaces   Alt+1…9 to jump"),
+    ("act12-scripting", "Script it from any terminal: lmux list, new-workspace, send"),
+    ("act13-agent", "Claude Code and Codex report status, with no setup"),
+    ("act14-themes", "Settings apply live, with eight themes"),
 ]
 
 
@@ -49,7 +53,7 @@ def main():
     for key, text in CAPTIONS:
         a = marks[key] - start + 0.3
         nxt = names[names.index(key) + 1]
-        b = min(marks[nxt] - start - 0.1, a + (12.0 if key == "act10-workspaces" else 4.6))
+        b = min(marks[nxt] - start - 0.1, a + (12.0 if key in ("act12-scripting", "act13-agent", "act14-themes") else 4.6))
         caps.append((a, b, text))
 
     draws = []
@@ -69,7 +73,7 @@ def main():
             f"drawtext=fontfile='{REG}':text='{esc(sub)}':fontsize=40:fontcolor=0xa8a8a0:x=(w-text_w)/2:y=h/2+80:alpha='{f}'[{label}]"
         )
 
-    intro = card("intro", "lmux", "Workspaces, tabs and splits for your terminal", INTRO)
+    intro = card("intro", "lmux", "Workspaces, tabs, splits and agent status for your terminal", INTRO)
     outro = (
         card("outro", "lmux", "github.com/nikcich/lmux", OUTRO).replace(
             "[outro]", ",drawtext=fontfile='" + str(REG) + "':text='Rust · GTK4 · libghostty':fontsize=30:fontcolor=0x6f6f66:x=(w-text_w)/2:y=h/2+150:alpha='" + fade_alpha(0.0, OUTRO, 0.5) + "'[outro]"

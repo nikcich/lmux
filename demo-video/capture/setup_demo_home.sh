@@ -19,8 +19,19 @@ alias ls='ls --color=auto'
 alias ll='ls -lah --color=auto'
 alias gl='git log --oneline --graph --decorate --color -14'
 export PATH="$HOME/projects/acme-api/scripts:$PATH"
-cd ~/projects/acme-api
+[ "$PWD" = "$HOME" ] && cd ~/projects/acme-api
 RC
+
+mkdir -p "$H/.config/lmux"
+cat > "$H/.config/lmux/config.toml" <<'CFG'
+[window]
+check_updates = false
+confirm_close = false
+
+[notifications]
+desktop = false
+sound = false
+CFG
 
 cat > "$H/demo-shell" <<'SH'
 #!/bin/bash
@@ -86,6 +97,16 @@ for s in "${steps[@]}"; do
   printf ' \e[38;5;114mdone\e[0m\n'
 done
 echo -e "\n\e[1mFinished\e[0m dist/acme-api in 1.4s"
+F
+cat > scripts/agent.sh <<'F'
+#!/usr/bin/env bash
+# Stand-in for a coding agent: reports status to lmux the same way the claude/codex wrappers do.
+lmux status working --agent Claude
+echo -e "\e[38;5;75m●\e[0m Refactoring the auth middleware..."
+for f in src/auth.py src/routes.py tests/test_auth.py; do sleep 1.1; echo -e "  \e[38;5;245medit\e[0m $f"; done
+sleep 1.2
+lmux status waiting --agent Claude
+lmux notify --title "Claude Code" "Needs your attention: approve the migration?"
 F
 chmod +x scripts/*.sh
 

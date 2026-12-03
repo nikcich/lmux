@@ -107,10 +107,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reads_a_child_command_line() {
-        let mut c = {
-            let _guard = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::process::Command::new("sleep").arg("7").spawn().unwrap()
-        };
+        let _guard = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = std::process::Command::new("sleep").arg("7").spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let got = super::child_argv(std::process::id());
         let _ = c.kill();
@@ -119,10 +117,8 @@ mod tests {
 
     #[test]
     fn finds_a_child_process_name() {
-        let mut c = {
-            let _guard = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::process::Command::new("sleep").arg("5").spawn().unwrap()
-        };
+        let _guard = crate::SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let got = super::child_command(std::process::id());
         let _ = c.kill();

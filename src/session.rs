@@ -41,6 +41,45 @@ impl AgentState {
     }
 }
 
+/// Claude Code only writes a conversation to disk once a message is sent, so an id from a session that was started
+/// and never used cannot be resumed.
+pub fn claude_session_exists(config_dir: &std::path::Path, id: &str) -> bool {
+    let Ok(dirs) = std::fs::read_dir(config_dir.join("projects")) else { return false };
+    dirs.flatten().any(|d| d.path().join(format!("{id}.jsonl")).is_file())
+}
+
+pub fn codex_session_exists(codex_home: &std::path::Path, id: &str) -> bool {
+    fn walk(dir: &std::path::Path, id: &str, depth: u32) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else { return false };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if depth > 0 && walk(&path, id, depth - 1) {
+                    return true;
+                }
+            } else if path.file_name().is_some_and(|n| n.to_string_lossy().contains(id)) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(&codex_home.join("sessions"), id, 4)
+}
+
+impl AgentState {
+    /// Whether the saved conversation can still be found on disk (true when we cannot tell).
+    pub fn session_exists(&self) -> bool {
+        let Some(id) = self.session.as_deref() else { return true };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let dir = |var: &str, sub: &str| std::env::var_os(var).map(std::path::PathBuf::from).or_else(|| home.clone().map(|h| h.join(sub)));
+        match self.name.as_str() {
+            "Claude" => dir("CLAUDE_CONFIG_DIR", ".claude").map_or(true, |d| claude_session_exists(&d, id)),
+            "Codex" => dir("CODEX_HOME", ".codex").map_or(true, |d| codex_session_exists(&d, id)),
+            _ => true,
+        }
+    }
+}
+
 /// Session ids come from outside lmux and end up typed into a shell, so only plain identifier characters pass.
 pub fn safe_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -252,5 +291,22 @@ mod tests {
             Node::Pane { tabs, .. } => assert!(tabs[0].agent.is_none() && tabs[0].command.is_none()),
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn finds_saved_conversations_on_disk() {
+        let root = std::env::temp_dir().join(format!("lmux-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("claude/projects/-home-a");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("abc-1.jsonl"), "{}").unwrap();
+        assert!(claude_session_exists(&root.join("claude"), "abc-1"));
+        assert!(!claude_session_exists(&root.join("claude"), "never-used"));
+        let day = root.join("codex/sessions/2026/12/03");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-12-03T10-00-00-019a.jsonl"), "{}").unwrap();
+        assert!(codex_session_exists(&root.join("codex"), "019a"));
+        assert!(!codex_session_exists(&root.join("codex"), "019b"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

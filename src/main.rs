@@ -588,6 +588,9 @@ impl App {
     fn restore_running(&self, tab: &Rc<pane::Tab>, saved: &session::TabState) {
         let cfg = config::current().window;
         if let Some(agent) = saved.agent.as_ref().filter(|_| cfg.resume_agents != "off") {
+            if !agent.session_exists() {
+                return;
+            }
             let Some(cmd) = agent.resume_command() else { return };
             if let Some(id) = agent.session.as_ref().filter(|s| session::safe_token(s)) {
                 self.sessions.borrow_mut().insert(tab.id, id.clone());
