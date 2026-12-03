@@ -72,6 +72,18 @@ lmux reopens where you left off: workspaces (order, names, colors), split layout
 custom names and working directories), the selected workspace, and window size. Shells start fresh in their saved
 directories. Turn it off with `restore_session = false` in `[window]`, or start clean once with `LMUX_NO_RESTORE=1`.
 
+**Agents come back too.** If Claude Code or Codex was running in a tab when you quit, lmux remembers its conversation
+id (reported by the hooks) and, after the restart, runs `claude --resume <id>` (or `codex resume <id>`) at that tab's
+prompt. The workspace card shows "↺ Claude ready to resume" (or "was waiting on you" if it needed you when you quit)
+until it is running again. Set `resume_agents = "prefill"` to only type the command and press Enter yourself. Without an id it falls back to `claude --continue` / `codex resume --last`. If you
+used `lmux setup claude`, run it again once to pick up the session-reporting hooks.
+
+```toml
+[window]
+resume_agents = "run"       # run | prefill (type it, you press Enter) | off
+restore_commands = false    # also type back (never run) the plain command that was running in each tab
+```
+
 ## Agent notifications
 
 Know which terminal needs you. A pane gets a blue ring, its tab a dot, its workspace card an unread badge and the

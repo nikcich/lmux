@@ -133,6 +133,8 @@ row:selected .wsclose { color: #ffffff; }
 .wsstate { font-size: 12px; font-weight: 500; }
 .wsstate.working { color: #ffd60a; }
 .wsstate.waiting { color: #ff9f0a; }
+.wsstate.resume { color: #8e8e93; }
+.wsstate.resume-waiting { color: #ff9f0a; }
 row:selected .ws .wsstate { color: rgba(255, 255, 255, 0.95); }
 .wsnote { font-size: 12px; font-weight: 500; color: #c8c8be; }
 row:selected .ws .wsnote { color: rgba(255, 255, 255, 0.9); }
@@ -264,6 +266,8 @@ struct App {
     notes: RefCell<notes::Store>,
     /// Agent activity per tab id: (state, agent name), set by `lmux status`.
     statuses: RefCell<std::collections::HashMap<u64, (String, String)>>,
+    /// Agent conversation id per tab, reported by hooks; saved with the session so it can be resumed.
+    sessions: RefCell<std::collections::HashMap<u64, String>>,
     gapp: Application,
     bell_badge: Label,
 }
@@ -546,6 +550,7 @@ impl App {
                         *tab.custom_title.borrow_mut() = Some(title.clone());
                         tab.label.set_text(title);
                     }
+                    self.restore_running(&tab, t);
                     ids.push(tab.id);
                 }
                 if let Some(id) = ids.get(*active) {
@@ -578,6 +583,56 @@ impl App {
         }
     }
 
+    /// Brings back what was running in a tab at the last quit: an agent conversation (typed at the prompt, or run
+    /// when `resume_agents = "run"`) or, with `restore_commands`, the plain command line (always only typed).
+    fn restore_running(&self, tab: &Rc<pane::Tab>, saved: &session::TabState) {
+        let cfg = config::current().window;
+        if let Some(agent) = saved.agent.as_ref().filter(|_| cfg.resume_agents != "off") {
+            if !agent.session_exists() {
+                return;
+            }
+            let Some(cmd) = agent.resume_command() else { return };
+            if let Some(id) = agent.session.as_ref().filter(|s| session::safe_token(s)) {
+                self.sessions.borrow_mut().insert(tab.id, id.clone());
+            }
+            let state = if agent.state == "waiting" { "resume-waiting" } else { "resume" };
+            self.statuses.borrow_mut().insert(tab.id, (state.to_string(), agent.name.clone()));
+            tab.term.send_text(&cmd, cfg.resume_agents == "run");
+        } else if cfg.restore_commands {
+            if let Some(cmd) = saved.command.as_ref().filter(|c| !c.contains('\n')) {
+                tab.term.send_text(cmd, false);
+            }
+        }
+    }
+
+    fn capture_tab(&self, t: &pane::Tab) -> session::TabState {
+        let statuses = self.statuses.borrow();
+        let status = statuses.get(&t.id);
+        let argv = t.term.pid.and_then(procinfo::child_argv);
+        let running = argv.is_some() || t.term.running_command().is_some();
+        let sniffed = argv.as_ref().and_then(|a| {
+            a.iter().take(2).find_map(|x| match x.rsplit('/').next().unwrap_or(x) {
+                "claude" => Some("Claude"),
+                "codex" => Some("Codex"),
+                _ => None,
+            })
+        });
+        let pending = status.filter(|(s, _)| s.starts_with("resume"));
+        let live = status.filter(|(s, _)| !s.starts_with("resume")).filter(|_| running);
+        let name = pending.map(|(_, a)| a.as_str()).or(live.map(|(_, a)| a.as_str()).filter(|a| !a.is_empty())).or(sniffed);
+        let agent = name.filter(|n| matches!(*n, "Claude" | "Codex")).map(|n| session::AgentState {
+            name: n.to_string(),
+            session: self.sessions.borrow().get(&t.id).cloned(),
+            state: match status.map(|(s, _)| s.as_str()) {
+                Some("waiting") | Some("resume-waiting") => "waiting".into(),
+                Some("working") => "working".into(),
+                _ => "idle".into(),
+            },
+        });
+        let command = if agent.is_some() { None } else { argv.as_deref().and_then(session::command_line) };
+        session::TabState { title: t.custom_title.borrow().clone(), cwd: t.term.cwd(), agent, command }
+    }
+
     fn capture_node(&self, ws: &Ws, w: &Widget) -> Option<session::Node> {
         if let Some(p) = w.downcast_ref::<Paned>() {
             let a = self.capture_node(ws, &p.start_child()?)?;
@@ -592,7 +647,7 @@ impl App {
             .tabs
             .borrow()
             .iter()
-            .map(|t| session::TabState { title: t.custom_title.borrow().clone(), cwd: t.term.cwd() })
+            .map(|t| self.capture_tab(t))
             .collect();
         if tabs.is_empty() {
             return None;
@@ -1107,6 +1162,7 @@ impl App {
             .flat_map(|w| w.panes.borrow().iter().flat_map(|p| p.tabs.borrow().iter().map(|t| t.id).collect::<Vec<_>>()).collect::<Vec<_>>())
             .collect();
         self.statuses.borrow_mut().retain(|id, _| live.contains(id));
+        self.sessions.borrow_mut().retain(|id, _| live.contains(id));
         let statuses = self.statuses.borrow();
         for ws in self.wss.borrow().iter() {
             let mut best: Option<(u8, String, String)> = None;
@@ -1114,8 +1170,10 @@ impl App {
                 for t in p.tabs.borrow().iter() {
                     let Some((state, agent)) = statuses.get(&t.id) else { continue };
                     let rank = match state.as_str() {
-                        "waiting" => 2,
-                        "working" => 1,
+                        "waiting" => 4,
+                        "working" => 3,
+                        "resume-waiting" => 2,
+                        "resume" => 1,
                         _ => continue,
                     };
                     if best.as_ref().map_or(true, |b| rank > b.0) {
@@ -1125,11 +1183,18 @@ impl App {
             }
             ws.state.remove_css_class("working");
             ws.state.remove_css_class("waiting");
+            ws.state.remove_css_class("resume");
+            ws.state.remove_css_class("resume-waiting");
             match best {
                 Some((_, state, agent)) => {
                     let who = if agent.is_empty() { "Agent" } else { agent.as_str() };
-                    let what = if state == "waiting" { "needs you" } else { "working" };
-                    ws.state.set_text(&format!("● {who} {what}"));
+                    let line = match state.as_str() {
+                        "waiting" => format!("● {who} needs you"),
+                        "resume-waiting" => format!("↺ {who} was waiting on you"),
+                        "resume" => format!("↺ {who} ready to resume"),
+                        _ => format!("● {who} working"),
+                    };
+                    ws.state.set_text(&line);
                     ws.state.add_css_class(&state);
                     ws.state.set_visible(true);
                 }
@@ -1191,11 +1256,14 @@ impl App {
                 self.add_note(tab, &title, &body, true);
                 Ok(serde_json::Value::Null)
             }
-            Status { tab, state, agent } => {
+            Status { tab, state, agent, session } => {
                 let (_, _, t) = self.resolve(tab)?;
+                if let Some(id) = session.filter(|s| session::safe_token(s)) {
+                    self.sessions.borrow_mut().insert(t.id, id);
+                }
                 if state == "clear" {
                     self.statuses.borrow_mut().remove(&t.id);
-                } else {
+                } else if !state.starts_with("resume") {
                     self.statuses.borrow_mut().insert(t.id, (state, agent));
                 }
                 self.refresh_status();
@@ -1746,6 +1814,7 @@ fn build_ui(app: &Application) {
         last_saved: RefCell::new(String::new()),
         notes: RefCell::new(notes::Store::default()),
         statuses: RefCell::new(std::collections::HashMap::new()),
+        sessions: RefCell::new(std::collections::HashMap::new()),
         gapp: app.clone(),
         bell_badge: bell_badge.clone(),
     });

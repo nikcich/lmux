@@ -23,6 +23,9 @@ pub enum Request {
         state: String,
         #[serde(default)]
         agent: String,
+        /// The agent's conversation id, kept so the tab can resume it after a restart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     /// Workspaces, panes and tabs as JSON.
     List,
@@ -175,8 +178,9 @@ Usage:
       --title TEXT           notification title (default: lmux)
       --body TEXT            notification text (or pass it as plain arguments)
       --tab ID               target tab (default: $LMUX_TAB_ID, the terminal you run this in)
-  lmux status STATE [--agent NAME] [--tab ID]
-                             show what an agent is doing in a tab: working, waiting, idle or clear
+  lmux status STATE [--agent NAME] [--session ID | --stdin] [--tab ID]
+                             show what an agent is doing in a tab: working, waiting, idle or clear.
+                             --session (or --stdin: read a hook's JSON for its session_id) lets lmux resume it after a restart
   lmux list [--json]         workspaces and their tabs (ids, titles, directories, agent status)
   lmux new-workspace [--name TEXT] [--cwd DIR]
   lmux new-tab [--tab ID]    prints the new tab's id (as do new-workspace and split)
@@ -243,22 +247,41 @@ fn call(name: &str, req: &Request) -> i32 {
     }
 }
 
+/// The conversation id in an agent hook's JSON payload (`session_id` for Claude Code, `thread-id` for Codex).
+pub fn session_from_payload(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    ["session_id", "thread-id", "thread_id"]
+        .iter()
+        .find_map(|k| v[*k].as_str())
+        .filter(|s| crate::session::safe_token(s))
+        .map(String::from)
+}
+
 fn run_status(args: &[String]) -> i32 {
-    let (mut state, mut agent, mut tab) = (String::new(), String::new(), env_tab());
+    let (mut state, mut agent, mut tab, mut session) = (String::new(), String::new(), env_tab(), None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--agent" => agent = it.next().cloned().unwrap_or_default(),
             "--tab" => tab = it.next().and_then(|v| v.parse().ok()),
+            "--session" => session = it.next().cloned().filter(|s| crate::session::safe_token(s)),
+            "--stdin" => {
+                use std::io::{IsTerminal, Read};
+                let mut text = String::new();
+                if !std::io::stdin().is_terminal() {
+                    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut text);
+                }
+                session = session_from_payload(&text);
+            }
             other if state.is_empty() => state = other.to_string(),
             _ => {}
         }
     }
     if !["working", "waiting", "idle", "clear"].contains(&state.as_str()) {
-        eprintln!("usage: lmux status working|waiting|idle|clear [--agent NAME] [--tab ID]");
+        eprintln!("usage: lmux status working|waiting|idle|clear [--agent NAME] [--session ID | --stdin] [--tab ID]");
         return 1;
     }
-    call("status", &Request::Status { tab, state, agent })
+    call("status", &Request::Status { tab, state, agent, session })
 }
 
 /// Entry point for agents that report through their own callback mechanism. Codex runs
@@ -271,7 +294,8 @@ fn run_hook(args: &[String]) -> i32 {
                 return 0;
             }
             let tab = env_tab();
-            let _ = request(&socket(), &Request::Status { tab, state: "idle".into(), agent: "Codex".into() });
+            let session = session_from_payload(&args.last().cloned().unwrap_or_default());
+            let _ = request(&socket(), &Request::Status { tab, state: "idle".into(), agent: "Codex".into(), session });
             call("hook", &Request::Notify { tab, title: "Codex".into(), body: "Finished".into() })
         }
         _ => {
@@ -523,7 +547,7 @@ mod tests {
         let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         assert_eq!(run(&["status", "working", "--agent", "Claude"]), Some(0));
-        assert_eq!(next(), Request::Status { tab: Some(5), state: "working".into(), agent: "Claude".into() });
+        assert_eq!(next(), Request::Status { tab: Some(5), state: "working".into(), agent: "Claude".into(), session: None });
         assert_eq!(run(&["status", "bogus"]), Some(1));
         assert_eq!(run(&["split", "down"]), Some(0));
         assert_eq!(next(), Request::Split { tab: Some(5), dir: "down".into() });
@@ -543,7 +567,7 @@ mod tests {
         let _ = next();
         // Codex's callback: only a finished turn reports.
         assert_eq!(run(&["hook", "codex", r#"{"type":"agent-turn-complete"}"#]), Some(0));
-        assert_eq!(next(), Request::Status { tab: Some(5), state: "idle".into(), agent: "Codex".into() });
+        assert_eq!(next(), Request::Status { tab: Some(5), state: "idle".into(), agent: "Codex".into(), session: None });
         assert_eq!(next(), Request::Notify { tab: Some(5), title: "Codex".into(), body: "Finished".into() });
         assert_eq!(run(&["hook", "codex", r#"{"type":"something-else"}"#]), Some(0));
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
@@ -566,5 +590,14 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"explode"}"#).is_err());
         assert_eq!(try_run_cli(&["lmux".into(), "version".into()]), Some(0));
         assert_eq!(try_run_cli(&["lmux".into()]), None);
+    }
+
+    #[test]
+    fn reads_session_ids_from_hook_payloads() {
+        assert_eq!(session_from_payload(r#"{"session_id":"ab-12","hook_event_name":"Stop"}"#).as_deref(), Some("ab-12"));
+        assert_eq!(session_from_payload(r#"{"type":"agent-turn-complete","thread-id":"019a_x"}"#).as_deref(), Some("019a_x"));
+        assert_eq!(session_from_payload(r#"{"session_id":"a b; ls"}"#), None);
+        assert_eq!(session_from_payload("garbage"), None);
+        assert_eq!(session_from_payload(""), None);
     }
 }

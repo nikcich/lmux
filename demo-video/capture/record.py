@@ -103,6 +103,7 @@ def paint_root(inp):
 def launch_lmux(inp):
     env = dict(os.environ)
     home = Path(os.environ.get("LMUX_DEMO_HOME", "/tmp/lmux-demo-home"))
+    (home / "run").mkdir(mode=0o700, exist_ok=True)
     env.update(
         DISPLAY=DISPLAY,
         GDK_BACKEND="x11",
@@ -112,6 +113,8 @@ def launch_lmux(inp):
         LMUX_WINDOW_SIZE=f"{WIN_W}x{WIN_H}",
         XDG_CONFIG_HOME=str(home / ".config"),
         NO_AT_BRIDGE="1",
+        LMUX_APP_ID="dev.lmux.demo",
+        XDG_RUNTIME_DIR=str(home / "run"),
         XCURSOR_THEME="Adwaita",
         XCURSOR_SIZE="32",
     )
@@ -198,7 +201,23 @@ class Demo:
         time.sleep(0.3)
 
 
+def place_dialogs(inp, main_id=None):
+    """No window manager in Xephyr: move any extra top-level window (Settings) to the middle of the lmux window."""
+    for w in inp.root.query_tree().children:
+        try:
+            geo = w.get_geometry()
+            if w.get_attributes().map_state != 2 or (geo.width >= 1000 and geo.height >= 800) or geo.width < 200:
+                continue
+            w.configure(x=WIN_X + (WIN_W - geo.width) // 2, y=WIN_Y + (WIN_H - geo.height) // 2)
+            inp.d.sync()
+            return (geo.width, geo.height)
+        except Exception:
+            continue
+    return None
+
+
 def story(d):
+    i = d.i
     mark("start")
     d.go(WIN_W * 0.6, WIN_H * 0.55, 0.01)
     d.wait(1.6)
@@ -208,104 +227,166 @@ def story(d):
     d.cmd("gl", 2.0)
 
     mark("act2-split-right")
-    d.click(WIN_W - 56, 70, 1.0)
+    d.click(SPLIT_R[0], SPLIT_R[1], 1.0)
     d.wait(0.7)
     d.click(WIN_W * 0.75, WIN_H * 0.5, 0.7)
     d.cmd("serve.sh", 2.6)
 
     mark("act3-split-down")
-    d.click(WIN_W - 26, 70, 0.9)
+    d.click(SPLIT_D[0], SPLIT_D[1], 0.9)
     d.wait(0.7)
     d.click(WIN_W * 0.75, WIN_H * 0.8, 0.7)
     d.cmd("tests.sh", 3.0)
 
     mark("act4-new-tab")
-    d.click(700, 70, 1.0, n=2)
+    d.click(700, TAB_Y, 1.0, n=2)
     d.wait(0.6)
     d.cmd("build.sh", 2.4)
 
     mark("act5-drag-split")
-    d.drag(T2_X, 70, 580, 862, dur=1.3, hold=0.9)
+    d.drag(T2_X, TAB_Y, 580, 860, dur=1.3, hold=0.9)
     d.wait(1.2)
 
     mark("act6-rename-tab")
-    d.click(340, 70, 1.0, button=3)
+    d.click(340, TAB_Y, 1.0, button=3)
     d.wait(0.8)
-    d.click(340 + 70, 70 + 26, 0.6)
+    d.click(340 + 60, TAB_Y + 24, 0.6)
     d.wait(0.5)
     d.type("api logs", delay=0.07)
-    d.i.press("Return")
+    i.press("Return")
     d.wait(1.4)
 
     mark("act7-search")
     d.click(1260, 250, 1.0)
-    d.i.combo("Control_L", "Shift_L", "f")
+    i.combo("Control_L", "Shift_L", "f")
     d.wait(0.5)
     d.type("401", delay=0.12)
     d.wait(1.6)
-    d.i.press("Return")
+    i.press("Return")
     d.wait(0.8)
-    d.i.press("Return")
+    i.press("Return")
     d.wait(1.0)
-    d.i.press("Escape")
+    i.press("Escape")
     d.wait(0.8)
 
     mark("act8-zoom")
     d.click(560, 300, 0.9)
     for _ in range(3):
-        d.i.combo("Control_L", "equal")
+        i.combo("Control_L", "equal")
         d.wait(0.5)
     d.wait(1.2)
     for _ in range(3):
-        d.i.combo("Control_L", "minus")
+        i.combo("Control_L", "minus")
         d.wait(0.4)
     d.wait(0.9)
 
     mark("act9-select")
-    d.click(*cell(40, 1), 0.9, n=2)
+    d.click(*cell(14, 1), 0.9, n=2)
     d.wait(1.1)
     d.click(*cell(12, 3), 0.7, n=3)
     d.wait(1.0)
     d.click(*cell(30, 3), 0.5, button=3)
     d.wait(1.8)
-    d.i.press("Escape")
+    i.press("Escape")
     d.wait(0.8)
 
-    mark("act10-workspaces")
-    d.click(120, WIN_H - 36, 1.2)
+    mark("act10-panes")
+    i.combo("Control_L", "Alt_L", "Right")
+    d.wait(1.0)
+    i.combo("Control_L", "Shift_L", "Return")
+    d.wait(2.2)
+    i.combo("Control_L", "Shift_L", "Return")
+    d.wait(1.0)
+    for _ in range(5):
+        i.combo("Control_L", "Alt_L", "Shift_L", "Left")
+        d.wait(0.22)
     d.wait(0.8)
-    d.cmd("cd ../web-app && ls -a", 1.4)
+    for _ in range(5):
+        i.combo("Control_L", "Alt_L", "Shift_L", "Right")
+        d.wait(0.22)
+    d.wait(0.8)
+
+    mark("act11-workspaces")
+    d.click(90, NEWWS_Y, 1.2)
+    d.wait(1.0)
     d.click(120, ROW2_Y, 1.0, button=3)
     d.wait(0.9)
     d.click(120 + 60, ROW2_Y + 24, 0.6)
     d.wait(0.4)
     d.type("web-app", delay=0.07)
-    d.i.press("Return")
-    d.wait(1.2)
+    i.press("Return")
+    d.wait(1.0)
     d.click(120, ROW2_Y, 0.6, button=3)
     d.wait(0.8)
     d.click(120 + SWATCH_X[3], ROW2_Y + SWATCH_DY, 0.7)
-    d.wait(1.3)
-    d.i.combo("Alt_L", "1")
+    d.wait(1.0)
+    d.click(WIN_W * 0.6, WIN_H * 0.5, 0.7)
+    d.cmd("cd ../web-app && ls -a", 1.2)
+    i.combo("Alt_L", "1")
+    d.wait(1.5)
+    i.combo("Alt_L", "2")
+    d.wait(1.2)
+
+    mark("act12-scripting")
+    d.cmd("lmux list", 2.8)
+    d.cmd("lmux new-workspace --name worker --cwd ~/projects/acme-api", 2.0)
+    d.cmd("lmux send --tab 5 tests.sh", 1.2)
+    d.wait(1.0)
+    i.combo("Alt_L", "2")
+    d.wait(3.2)
+    i.combo("Alt_L", "3")
+    d.wait(1.0)
+
+    mark("act13-agent")
+    d.cmd("agent.sh", 0.5)
+    d.wait(0.6)
+    i.combo("Alt_L", "1")
+    d.wait(4.4)
+    d.click(BELL[0], BELL[1], 0.9)
+    d.wait(2.2)
+    i.press("Escape")
+    d.wait(0.5)
+    i.combo("Control_L", "Shift_L", "u")
+    d.wait(2.2)
+
+    mark("act14-themes")
+    d.click(GEAR[0], GEAR[1], 1.0)
+    for _ in range(60):
+        if place_dialogs(d.i):
+            break
+        time.sleep(0.02)
     d.wait(1.6)
-    d.i.combo("Alt_L", "2")
-    d.wait(1.4)
-    d.i.combo("Alt_L", "1")
-    d.wait(1.6)
+    for item_y in THEME_Y[:3]:
+        d.click(THEME_DD[0], THEME_DD[1], 0.8)
+        d.wait(0.7)
+        d.click(THEME_DD[0] - 40, item_y, 0.5)
+        d.wait(2.0)
+    d.click(THEME_DD[0], THEME_DD[1], 0.6)
+    d.wait(0.7)
+    d.click(THEME_DD[0] - 40, THEME_Y[5], 0.5)
+    d.wait(2.2)
 
     mark("end")
     d.wait(1.2)
 
 
-T2_X = 530
+TAB_Y = 59
+SPLIT_R = (1550, 59)
+SPLIT_D = (1576, 59)
+BELL = (68, 24)
+GEAR = (1456, 24)
+NEWWS_Y = 867
+THEME_DD = (975, 171)
+THEME_Y = [256, 289, 322, 355, 388, 421, 454]  # tokyo-night, dracula, nord, gruvbox, solarized, catppuccin, one-dark
+T2_X = 500
 CELL_W, CELL_H = 9, 21
-ROW2_Y = 171
-SWATCH_X = [27 + 25 * i for i in range(9)]
-SWATCH_DY = 78
+ROW2_Y = 184
+SWATCH_X = [28 + 25 * i for i in range(8)]
+SWATCH_DY = 79
 
 
-def cell(col, row, pane_x=246):
-    return pane_x + 14 + col * CELL_W + CELL_W / 2, 88 + 14 + row * CELL_H + CELL_H / 2
+def cell(col, row, pane_x=240):
+    return pane_x + 15 + col * CELL_W + CELL_W / 2, 98 + row * CELL_H
 
 
 def main():
