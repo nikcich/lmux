@@ -64,8 +64,8 @@ pub struct WindowCfg {
     pub restore_session: bool,
     pub confirm_close: bool,
     pub check_updates: bool,
-    /// What to do with an agent (Claude Code, Codex) that was running at the last quit: `prefill` types the resume
-    /// command at the prompt without running it, `run` runs it, `off` does nothing.
+    /// What to do with an agent (Claude Code, Codex) that was running at the last quit: `run` resumes it, `prefill`
+    /// types the resume command at the prompt without running it, `off` does nothing.
     pub resume_agents: String,
     /// Also type back (never run) the foreground command that was running in each tab.
     pub restore_commands: bool,
@@ -73,7 +73,7 @@ pub struct WindowCfg {
 
 impl Default for WindowCfg {
     fn default() -> Self {
-        Self { restore_session: true, confirm_close: true, check_updates: true, resume_agents: "prefill".into(), restore_commands: false }
+        Self { restore_session: true, confirm_close: true, check_updates: true, resume_agents: "run".into(), restore_commands: false }
     }
 }
 
@@ -148,7 +148,7 @@ font_scale = 100              # percent, 70-160
 [window]
 restore_session = true        # reopen your workspaces, tabs and splits
 confirm_close = true          # ask before closing busy workspaces or the last terminal
-resume_agents = "prefill"     # prefill | run | off: bring back Claude Code / Codex conversations that were running at quit
+resume_agents = "run"         # run | prefill | off: bring back Claude Code / Codex conversations that were running at quit
 restore_commands = false      # also type back (never run) the command that was running in each tab
 check_updates = true          # look for a newer release on GitHub at startup (only shows a link; never installs)
 
