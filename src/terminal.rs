@@ -39,13 +39,8 @@ thread_local! {
 }
 
 fn family_installed(name: &str) -> bool {
-    let out = std::process::Command::new("fc-match")
-        .args(["-f", "%{family}", name])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .unwrap_or_default();
-    out.split(',').any(|n| n.trim().eq_ignore_ascii_case(name))
+    use gtk4::pango::prelude::FontMapExt;
+    pangocairo::FontMap::default().list_families().iter().any(|f| f.name().eq_ignore_ascii_case(name))
 }
 
 fn auto_family() -> String {
@@ -69,13 +64,46 @@ fn resolve_family(want: &str) -> String {
     })
 }
 
+/// "en_US" (macOS AppleLocale, possibly with an @region suffix) -> "en_US.UTF-8".
+fn utf8_locale_for(apple_locale: &str) -> String {
+    let base = apple_locale.trim().split('@').next().unwrap_or("").replace('-', "_");
+    let ok = !base.is_empty() && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    format!("{}.UTF-8", if ok { base.as_str() } else { "en_US" })
+}
+
+fn default_utf8_locale() -> String {
+    static LOCALE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LOCALE
+        .get_or_init(|| {
+            let apple = std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .unwrap_or_default();
+            utf8_locale_for(&apple)
+        })
+        .clone()
+}
+
 fn current_px(cfg: &Config) -> f64 {
     (cfg.terminal.font_size.clamp(5.0, 48.0) * 96.0 / 72.0 + ZOOM.with(|z| z.get())).clamp(7.0, 64.0)
 }
 
+/// Symbol fonts tried, in order, for glyphs the main font lacks (Powerlevel10k / Nerd Font icons live in the
+/// private-use area). Pango uses a comma-separated family list as a fallback chain, so any of these that is
+/// installed fills the gaps, which is what Ghostty does with its bundled symbols font.
+const SYMBOL_FALLBACKS: &[&str] = &["Symbols Nerd Font Mono", "Symbols Nerd Font", "MesloLGS NF", "JetBrainsMono Nerd Font Mono", "Hack Nerd Font Mono"];
+
+fn family_chain(primary: &str) -> String {
+    let mut v = vec![primary.to_string()];
+    v.extend(SYMBOL_FALLBACKS.iter().filter(|f| !f.eq_ignore_ascii_case(primary)).map(|f| f.to_string()));
+    v.join(", ")
+}
+
 fn font_desc(family: &str, px: f64, bold: bool, italic: bool) -> pango::FontDescription {
     let mut fd = pango::FontDescription::new();
-    fd.set_family(family);
+    fd.set_family(&family_chain(family));
     fd.set_absolute_size(px * pango::SCALE as f64);
     fd.set_weight(if bold { pango::Weight::Bold } else { pango::Weight::Normal });
     fd.set_style(if italic { pango::Style::Italic } else { pango::Style::Normal });
@@ -803,10 +831,32 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>, tab_id: u
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())
     };
     let mut cmd = CommandBuilder::new(shell);
+    if cfg!(target_os = "macos") {
+        // Like Terminal.app and iTerm: a login shell, so /etc/zprofile and ~/.zprofile set up PATH (Homebrew etc.).
+        // An app launched from Finder only inherits launchd's minimal environment.
+        cmd.arg("-l");
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "lmux");
     cmd.env("LMUX_TAB_ID", tab_id.to_string());
+    if cfg!(target_os = "macos") {
+        let unset = |k: &str| std::env::var(k).map(|v| v.is_empty()).unwrap_or(true);
+        if unset("LANG") && unset("LC_ALL") {
+            // Finder-launched apps have no locale; without UTF-8 the prompt (p10k etc.) renders as garbage.
+            cmd.env("LANG", default_utf8_locale());
+        }
+    }
+    // The macOS bundle's launcher points GTK at its own data; keep that out of the user's shell.
+    if std::env::var_os("LMUX_BUNDLED").is_some() {
+        cmd.env_remove("GSETTINGS_SCHEMA_DIR");
+        cmd.env_remove("LMUX_BUNDLED");
+        match std::env::var("LMUX_ORIG_XDG_DATA_DIRS") {
+            Ok(v) if !v.is_empty() => cmd.env("XDG_DATA_DIRS", v),
+            _ => cmd.env_remove("XDG_DATA_DIRS"),
+        }
+        cmd.env_remove("LMUX_ORIG_XDG_DATA_DIRS");
+    }
     CHILD_ENV.with(|e| {
         for (k, v) in e.borrow().iter() {
             cmd.env(k, v);
@@ -1728,5 +1778,26 @@ mod tests {
         let (a, b, _) = find_url_at(&row, 5).unwrap();
         assert_eq!((a, b), (3, 13));
         assert!(find_url_at(&row, 14).is_none());
+    }
+
+    #[test]
+    fn locale_and_font_chain_helpers() {
+        assert_eq!(utf8_locale_for("en_US\n"), "en_US.UTF-8");
+        assert_eq!(utf8_locale_for("de_DE@rg=atzzzz"), "de_DE.UTF-8");
+        assert_eq!(utf8_locale_for("pt-BR"), "pt_BR.UTF-8");
+        assert_eq!(utf8_locale_for(""), "en_US.UTF-8");
+        assert_eq!(utf8_locale_for("../../x"), "en_US.UTF-8");
+        let chain = family_chain("JetBrains Mono");
+        assert!(chain.starts_with("JetBrains Mono, Symbols Nerd Font Mono"));
+        assert_eq!(chain.matches("Symbols Nerd Font Mono").count(), 1);
+        assert!(family_chain("Symbols Nerd Font Mono").starts_with("Symbols Nerd Font Mono, Symbols Nerd Font,"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn finds_installed_fonts_without_fc_match() {
+        assert!(family_installed("Menlo"));
+        assert!(family_installed("menlo"), "case-insensitive");
+        assert!(!family_installed("Definitely Not A Font 123"));
     }
 }

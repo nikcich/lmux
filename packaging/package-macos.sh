@@ -39,6 +39,8 @@ cat > "$APP/Contents/MacOS/lmux-launcher" <<'LAUNCH'
 #!/bin/bash
 DIR="$(cd "$(dirname "$0")" && pwd)"
 RES="$DIR/../Resources"
+export LMUX_BUNDLED=1
+export LMUX_ORIG_XDG_DATA_DIRS="${XDG_DATA_DIRS:-}"
 export XDG_DATA_DIRS="$RES/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export GSETTINGS_SCHEMA_DIR="$RES/share/glib-2.0/schemas"
 exec "$DIR/lmux" "$@"
