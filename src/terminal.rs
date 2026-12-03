@@ -794,6 +794,11 @@ pub fn new_terminal(on_exit: impl Fn() + 'static, cwd: Option<String>, tab_id: u
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())
     };
     let mut cmd = CommandBuilder::new(shell);
+    if cfg!(target_os = "macos") {
+        // Like Terminal.app and iTerm: a login shell, so /etc/zprofile and ~/.zprofile set up PATH (Homebrew etc.).
+        // An app launched from Finder only inherits launchd's minimal environment.
+        cmd.arg("-l");
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "lmux");
